@@ -2,6 +2,8 @@ package com.efrain.galeriapro
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.app.PendingIntent
 import android.app.Dialog
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -20,6 +22,7 @@ import android.provider.MediaStore
 import android.view.Gravity
 import android.view.View
 import android.widget.GridLayout
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.MediaController
 import android.widget.VideoView
@@ -28,6 +31,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import android.content.ContentUris
+import android.text.TextWatcher
+import android.text.Editable
 
 class MainActivity : Activity() {
     private lateinit var content: LinearLayout
@@ -40,7 +45,7 @@ class MainActivity : Activity() {
     private val requestMedia = 41
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var mediaLoadToken = 0
-    private data class MediaEntry(val uri: Uri, val name: String, val bitmap: Bitmap?)
+    private data class MediaEntry(val uri: Uri, val name: String, val dateAdded: Long, val bitmap: Bitmap?)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -136,11 +141,12 @@ class MainActivity : Activity() {
             var loadError = false
             try {
                 val collection = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                val projection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME)
+                val projection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATE_ADDED)
                 val sort = MediaStore.MediaColumns.DATE_ADDED + " DESC"
                 contentResolver.query(collection, projection, null, null, sort)?.use { cursor ->
                     val idIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
                     val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val dateIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
                     // Mostrar primero los 120 archivos más recientes para evitar consumir demasiada memoria.
                     while (cursor.moveToNext() && entries.size < 120) {
                         val id = cursor.getLong(idIndex)
@@ -155,7 +161,7 @@ class MainActivity : Activity() {
                                 MediaStore.Images.Thumbnails.getThumbnail(contentResolver, id, MediaStore.Images.Thumbnails.MINI_KIND, null)
                             }
                         } catch (_: Exception) { null }
-                        entries.add(MediaEntry(uri, filename, bitmap))
+                        entries.add(MediaEntry(uri, filename, if (dateIndex >= 0) cursor.getLong(dateIndex) else 0L, bitmap))
                     }
                 }
             } catch (_: SecurityException) {
@@ -195,36 +201,88 @@ class MainActivity : Activity() {
                     infoCard(if (video) "Aún no hay videos para mostrar." else "Aún no hay fotografías para mostrar.")
                     return@post
                 }
-                val grid = GridLayout(this).apply { columnCount = 3; useDefaultMargins = false }
-                entries.forEach { entry ->
-                    val cell = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(dp(3), dp(3), dp(3), dp(8))
-                        isClickable = true
-                        isFocusable = true
-                        setOnClickListener { openMedia(entry.uri, video) }
-                    }
-                    val thumb = ImageView(this).apply {
-                        scaleType = ImageView.ScaleType.CENTER_CROP
-                        background = rounded(Color.rgb(230,232,240), 10)
-                        if (entry.bitmap != null) setImageBitmap(entry.bitmap)
-                        else setImageResource(android.R.drawable.ic_menu_gallery)
-                    }
-                    cell.addView(thumb, LinearLayout.LayoutParams(-1, dp(112)))
-                    cell.addView(label(entry.name, 10f, muted, false).apply {
-                        maxLines = 1
-                        ellipsize = android.text.TextUtils.TruncateAt.END
-                        setPadding(dp(3), dp(4), dp(3), 0)
-                    })
-                    val params = GridLayout.LayoutParams().apply {
-                        width = 0
-                        height = -2
-                        columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
-                    }
-                    grid.addView(cell, params)
+                val search = EditText(this).apply {
+                    hint = "Buscar por nombre…"
+                    textSize = 14f
+                    singleLine = true
+                    setPadding(dp(14), dp(10), dp(14), dp(10))
+                    background = rounded(Color.WHITE, 14)
                 }
+                content.addView(search, matchWrap().apply { bottomMargin = dp(10) })
+                val sortBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                val grid = GridLayout(this).apply { columnCount = 3; useDefaultMargins = false }
+                var sortMode = 0
+                fun drawGrid(filter: String) {
+                    grid.removeAllViews()
+                    val filtered = entries.filter { it.name.contains(filter, ignoreCase = true) }.let { list ->
+                        when (sortMode) {
+                            1 -> list.sortedBy { it.dateAdded }
+                            2 -> list.sortedBy { it.name.lowercase() }
+                            else -> list.sortedByDescending { it.dateAdded }
+                        }
+                    }
+                    if (filtered.isEmpty()) {
+                        grid.addView(label("No se encontraron archivos.", 13f, muted, false).apply {
+                            setPadding(dp(12), dp(18), dp(12), dp(18))
+                        })
+                    }
+                    filtered.forEach { entry ->
+                        val cell = LinearLayout(this).apply {
+                            orientation = LinearLayout.VERTICAL
+                            setPadding(dp(3), dp(3), dp(3), dp(8))
+                            isClickable = true
+                            isFocusable = true
+                            setOnClickListener { openMedia(entry.uri, video) }
+                            setOnLongClickListener { showMediaOptions(entry, video); true }
+                        }
+                        val thumb = ImageView(this).apply {
+                            scaleType = ImageView.ScaleType.CENTER_CROP
+                            background = rounded(Color.rgb(230,232,240), 10)
+                            if (entry.bitmap != null) setImageBitmap(entry.bitmap)
+                            else setImageResource(android.R.drawable.ic_menu_gallery)
+                        }
+                        cell.addView(thumb, LinearLayout.LayoutParams(-1, dp(112)))
+                        cell.addView(label(entry.name, 10f, muted, false).apply {
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                            setPadding(dp(3), dp(4), dp(3), 0)
+                        })
+                        val params = GridLayout.LayoutParams().apply {
+                            width = 0
+                            height = -2
+                            columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                        }
+                        grid.addView(cell, params)
+                    }
+                }
+                val sortLabels = listOf("Más recientes", "Más antiguos", "Nombre")
+                sortLabels.forEachIndexed { index, title ->
+                    val chip = TextView(this).apply {
+                        text = title
+                        textSize = 11f
+                        gravity = Gravity.CENTER
+                        setTextColor(if (index == sortMode) Color.WHITE else muted)
+                        background = rounded(if (index == sortMode) accent else Color.WHITE, 16)
+                        setPadding(dp(9), dp(9), dp(9), dp(9))
+                        setOnClickListener {
+                            sortMode = index
+                            sortBar.childrenTextColor(sortMode, accent, muted)
+                            drawGrid(search.text.toString())
+                        }
+                    }
+                    sortBar.addView(chip, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                        marginEnd = dp(5)
+                    })
+                }
+                content.addView(sortBar, matchWrap().apply { bottomMargin = dp(8) })
                 content.addView(grid, matchWrap())
-                if (entries.size == 120) note("Mostrando los 120 archivos más recientes para mantener la aplicación rápida.")
+                search.addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { drawGrid(s?.toString().orEmpty()) }
+                    override fun afterTextChanged(s: Editable?) {}
+                })
+                drawGrid("")
+                if (entries.size == 120) note("Mostrando los 120 archivos más recientes para mantener la aplicación rápida. Mantén pulsado un archivo para compartirlo o eliminarlo.")
             }
         }.start()
     }
@@ -243,6 +301,13 @@ class MainActivity : Activity() {
     @Deprecated("Uses Android document picker result")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 53) {
+            if (resultCode == RESULT_OK) {
+                Toast.makeText(this, "Archivo eliminado", Toast.LENGTH_SHORT).show()
+                render()
+            }
+            return
+        }
         if (requestCode != 52 || resultCode != RESULT_OK || data?.data == null) return
         val uri = data.data!!
         try {
@@ -257,6 +322,63 @@ class MainActivity : Activity() {
             })
         } catch (_: Exception) {
             Toast.makeText(this, "No hay una aplicación compatible para abrir este documento.", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun showMediaOptions(entry: MediaEntry, video: Boolean) {
+        AlertDialog.Builder(this)
+            .setTitle(entry.name.ifBlank { if (video) "Video" else "Fotografía" })
+            .setItems(arrayOf("Abrir", "Compartir", "Eliminar")) { _, which ->
+                when (which) {
+                    0 -> openMedia(entry.uri, video)
+                    1 -> shareMedia(entry.uri, video)
+                    2 -> confirmDelete(entry.uri, entry.name)
+                }
+            }
+            .show()
+    }
+
+    private fun shareMedia(uri: Uri, video: Boolean) {
+        try {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = if (video) "video/*" else "image/*"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = android.content.ClipData.newUri(contentResolver, "Galería Pro", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, "Compartir archivo"))
+        } catch (_: Exception) {
+            Toast.makeText(this, "No se pudo compartir este archivo.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun confirmDelete(uri: Uri, filename: String) {
+        AlertDialog.Builder(this)
+            .setTitle("Eliminar archivo")
+            .setMessage("¿Seguro que deseas eliminar \"$filename\"? Esta acción no se puede deshacer.")
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Eliminar") { _, _ -> deleteMedia(uri) }
+            .show()
+    }
+
+    private fun deleteMedia(uri: Uri) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val request = MediaStore.createDeleteRequest(contentResolver, listOf(uri))
+                startIntentSenderForResult(request.intentSender, 53, null, 0, 0, 0)
+            } else {
+                val deleted = contentResolver.delete(uri, null, null)
+                if (deleted > 0) {
+                    Toast.makeText(this, "Archivo eliminado", Toast.LENGTH_SHORT).show()
+                    render()
+                } else {
+                    Toast.makeText(this, "No se pudo eliminar el archivo.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } catch (_: SecurityException) {
+            Toast.makeText(this, "Android requiere autorización para eliminar este archivo.", Toast.LENGTH_LONG).show()
+        } catch (_: Exception) {
+            Toast.makeText(this, "No se pudo eliminar el archivo.", Toast.LENGTH_SHORT).show()
         }
     }
 
