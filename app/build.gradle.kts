@@ -2,15 +2,39 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+val releaseRunNumber = System.getenv("GITHUB_RUN_NUMBER") ?: "1"
+val releaseStorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+
 android {
     namespace = "com.efrain.galeriapro"
     compileSdk = 35
+
     defaultConfig {
         applicationId = "com.efrain.galeriapro"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = releaseRunNumber.toIntOrNull() ?: 1
+        versionName = "1.0.$releaseRunNumber"
+    }
+
+    signingConfigs {
+        create("release") {
+            storeFile = file(releaseStorePath ?: error("Falta configurar ANDROID_KEYSTORE_PATH"))
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                ?: error("Falta ANDROID_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                ?: error("Falta ANDROID_KEY_ALIAS")
+            keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                ?: error("Falta ANDROID_KEY_PASSWORD")
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            signingConfig = signingConfigs.getByName("release")
+            isMinifyEnabled = false
+        }
     }
 
     compileOptions {
