@@ -2,6 +2,7 @@ package com.efrain.galeriapro
 
 import android.Manifest
 import android.app.Activity
+import android.app.Dialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.Cursor
@@ -20,6 +21,8 @@ import android.view.Gravity
 import android.view.View
 import android.widget.GridLayout
 import android.widget.ImageView
+import android.widget.MediaController
+import android.widget.VideoView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -258,9 +261,42 @@ class MainActivity : Activity() {
     }
 
     private fun openMedia(uri: Uri, video: Boolean) {
+        // Abrir el contenido dentro de Galería Pro, sin lanzar el selector de aplicaciones de Android.
         try {
-            startActivity(Intent(Intent.ACTION_VIEW).apply { setDataAndType(uri, if (video) "video/*" else "image/*"); addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) })
-        } catch (_: Exception) { Toast.makeText(this, "No se pudo abrir este archivo.", Toast.LENGTH_SHORT).show() }
+            val viewer = Dialog(this)
+            if (video) {
+                val player = VideoView(this).apply {
+                    setVideoURI(uri)
+                    val controller = MediaController(this@MainActivity)
+                    controller.setAnchorView(this)
+                    setMediaController(controller)
+                    setOnPreparedListener { mediaPlayer ->
+                        mediaPlayer.isLooping = false
+                        start()
+                    }
+                    setOnErrorListener { _, _, _ ->
+                        Toast.makeText(this@MainActivity, "No se pudo reproducir este video.", Toast.LENGTH_SHORT).show()
+                        viewer.dismiss()
+                        true
+                    }
+                }
+                viewer.setContentView(player)
+            } else {
+                val image = ImageView(this).apply {
+                    setBackgroundColor(Color.BLACK)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    contentDescription = "Fotografía"
+                    setImageURI(uri)
+                }
+                viewer.setContentView(image)
+            }
+            viewer.window?.setBackgroundDrawableResource(android.R.color.black)
+            viewer.show()
+            viewer.window?.setLayout(-1, -1)
+            viewer.window?.setBackgroundDrawableResource(android.R.color.black)
+        } catch (_: Exception) {
+            Toast.makeText(this, "No se pudo abrir este archivo dentro de Galería Pro.", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun hasAnyMediaPermission(): Boolean {
