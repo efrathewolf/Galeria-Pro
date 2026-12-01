@@ -204,7 +204,7 @@ class MainActivity : Activity() {
                 val search = EditText(this).apply {
                     hint = "Buscar por nombre…"
                     textSize = 14f
-                    singleLine = true
+                    setSingleLine(true)
                     setPadding(dp(14), dp(10), dp(14), dp(10))
                     background = rounded(Color.WHITE, 14)
                 }
