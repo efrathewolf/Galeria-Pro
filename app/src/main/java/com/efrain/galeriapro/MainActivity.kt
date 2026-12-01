@@ -63,7 +63,7 @@ class MainActivity : Activity() {
     private fun render() {
         content.removeAllViews()
         val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        listOf("Inicio", "Fotos", "Videos", "Más").forEach { item ->
+        listOf("Inicio", "Fotos", "Videos", "Documentos", "Más").forEach { item ->
             val b = TextView(this).apply {
                 text = item; textSize = 13f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
                 setTextColor(if (section == item) Color.WHITE else muted)
@@ -84,9 +84,20 @@ class MainActivity : Activity() {
                 sectionHeading("Explorar", "Tus archivos multimedia")
                 action("▦", "Todas las fotografías", "Ver imágenes en miniatura") { section = "Fotos"; render() }
                 action("▶", "Todos los videos", "Ver videos guardados") { section = "Videos"; render() }
+                action("▤", "Organizar documentos", "Abrir PDF, Word, Excel, PowerPoint y más") { section = "Documentos"; render() }
             }
             "Fotos" -> showMedia(false)
             "Videos" -> showMedia(true)
+            "Documentos" -> {
+                sectionHeading("Organizar documentos", "Accesos por tipo para localizar y abrir tus archivos. Los documentos permanecen en tu teléfono.")
+                action("📕", "Documentos PDF", "Buscar archivos PDF") { pickDocuments(arrayOf("application/pdf")) }
+                action("📝", "Documentos Word", "DOC y DOCX") { pickDocuments(arrayOf("application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")) }
+                action("📊", "Hojas de cálculo", "XLS, XLSX y CSV") { pickDocuments(arrayOf("application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "text/csv")) }
+                action("📽", "Presentaciones", "PPT y PPTX") { pickDocuments(arrayOf("application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation")) }
+                action("📄", "Texto y otros documentos", "TXT y formatos compatibles") { pickDocuments(arrayOf("text/plain", "text/rtf")) }
+                action("📂", "Explorar todos los documentos", "Elegir cualquier archivo del dispositivo") { pickDocuments(null) }
+                note("Selecciona un archivo para abrirlo con una aplicación compatible instalada. La organización es por tipo de documento; no se mueven ni modifican tus archivos.")
+            }
             else -> {
                 sectionHeading("Apoya Galería Pro 💜", "Si la aplicación te resulta útil, puedes apoyar voluntariamente su desarrollo. Tu apoyo no es obligatorio.")
                 infoCard("Desarrollador: Efrain Vazquez\nPayPal: $paypalEmail")
@@ -144,6 +155,37 @@ class MainActivity : Activity() {
         }
         if (count == 0) infoCard(if (video) "Aún no hay videos para mostrar." else "Aún no hay fotografías para mostrar.")
         else content.addView(grid, matchWrap())
+    }
+
+    private fun pickDocuments(mimeTypes: Array<String>?) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = if (mimeTypes == null || mimeTypes.isEmpty()) "*/*" else if (mimeTypes.size == 1) mimeTypes[0] else "*/*"
+            if (mimeTypes != null && mimeTypes.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        try { startActivityForResult(intent, 52) }
+        catch (_: Exception) { Toast.makeText(this, "No se pudo abrir el selector de documentos.", Toast.LENGTH_SHORT).show() }
+    }
+
+    @Deprecated("Uses Android document picker result")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != 52 || resultCode != RESULT_OK || data?.data == null) return
+        val uri = data.data!!
+        try {
+            val flags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            if (flags != 0) contentResolver.takePersistableUriPermission(uri, flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: Exception) { }
+        try {
+            val mime = contentResolver.getType(uri) ?: "*/*"
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+        } catch (_: Exception) {
+            Toast.makeText(this, "No hay una aplicación compatible para abrir este documento.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun openMedia(uri: Uri, video: Boolean) {
