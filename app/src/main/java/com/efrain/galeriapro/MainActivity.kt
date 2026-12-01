@@ -266,7 +266,11 @@ class MainActivity : Activity() {
                         setPadding(dp(9), dp(9), dp(9), dp(9))
                         setOnClickListener {
                             sortMode = index
-                            sortBar.childrenTextColor(sortMode, accent, muted)
+                            for (i in 0 until sortBar.childCount) {
+                                val item = sortBar.getChildAt(i) as? TextView
+                                item?.setTextColor(if (i == sortMode) Color.WHITE else muted)
+                                item?.background = rounded(if (i == sortMode) accent else Color.WHITE, 16)
+                            }
                             drawGrid(search.text.toString())
                         }
                     }
