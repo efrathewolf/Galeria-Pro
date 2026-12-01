@@ -13,6 +13,8 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.view.Gravity
 import android.view.View
@@ -33,6 +35,9 @@ class MainActivity : Activity() {
     private val accent = Color.rgb(91, 76, 230)
     private val page = Color.rgb(246, 247, 251)
     private val requestMedia = 41
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var mediaLoadToken = 0
+    private data class MediaEntry(val uri: Uri, val name: String, val bitmap: Bitmap?)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -118,43 +123,107 @@ class MainActivity : Activity() {
             action("🔒", "Dar permiso para ver archivos", "Android necesita tu autorización para mostrar tu contenido") { requestMediaPermission() }
             return
         }
-        val collection = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        val projection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME)
-        val sort = MediaStore.MediaColumns.DATE_ADDED + " DESC"
-        val grid = GridLayout(this).apply { columnCount = 3; useDefaultMargins = false }
-        var count = 0
-        try {
-            contentResolver.query(collection, projection, null, null, sort)?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
-                    val uri = ContentUris.withAppendedId(collection, id)
-                    val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(3), dp(3), dp(3), dp(8)); isClickable = true; setOnClickListener { openMedia(uri, video) } }
-                    val thumb = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = rounded(Color.rgb(230,232,240), 10) }
-                    try {
-                        if (Build.VERSION.SDK_INT >= 29) {
-                            val bitmap = contentResolver.loadThumbnail(uri, android.util.Size(dp(116), dp(116)), null)
-                            thumb.setImageBitmap(bitmap)
-                        } else {
-                            val bitmap = if (video) MediaStore.Video.Thumbnails.getThumbnail(contentResolver, id, MediaStore.Video.Thumbnails.MINI_KIND, null)
-                                else MediaStore.Images.Thumbnails.getThumbnail(contentResolver, id, MediaStore.Images.Thumbnails.MINI_KIND, null)
-                            thumb.setImageBitmap(bitmap)
-                        }
-                    } catch (_: Exception) { thumb.setImageResource(android.R.drawable.ic_menu_gallery) }
-                    cell.addView(thumb, LinearLayout.LayoutParams(-1, dp(112)))
+
+        // La consulta y la generación de miniaturas se ejecutan fuera del hilo principal.
+        val token = ++mediaLoadToken
+        infoCard("Cargando tus archivos…")
+        Thread {
+            val entries = mutableListOf<MediaEntry>()
+            var permissionError = false
+            var loadError = false
+            try {
+                val collection = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                val projection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME)
+                val sort = MediaStore.MediaColumns.DATE_ADDED + " DESC"
+                contentResolver.query(collection, projection, null, null, sort)?.use { cursor ->
+                    val idIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
                     val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
-                    val filename = if (nameIndex >= 0) cursor.getString(nameIndex) ?: "" else ""
-                    cell.addView(label(filename, 10f, muted, false).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(dp(3),dp(4),dp(3),0) })
-                    val params = GridLayout.LayoutParams().apply { width = 0; height = -2; columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f) }
-                    grid.addView(cell, params)
-                    count++
+                    // Mostrar primero los 120 archivos más recientes para evitar consumir demasiada memoria.
+                    while (cursor.moveToNext() && entries.size < 120) {
+                        val id = cursor.getLong(idIndex)
+                        val uri = ContentUris.withAppendedId(collection, id)
+                        val filename = if (nameIndex >= 0) cursor.getString(nameIndex) ?: "" else ""
+                        val bitmap = try {
+                            if (Build.VERSION.SDK_INT >= 29) {
+                                contentResolver.loadThumbnail(uri, android.util.Size(dp(116), dp(116)), null)
+                            } else if (video) {
+                                MediaStore.Video.Thumbnails.getThumbnail(contentResolver, id, MediaStore.Video.Thumbnails.MINI_KIND, null)
+                            } else {
+                                MediaStore.Images.Thumbnails.getThumbnail(contentResolver, id, MediaStore.Images.Thumbnails.MINI_KIND, null)
+                            }
+                        } catch (_: Exception) { null }
+                        entries.add(MediaEntry(uri, filename, bitmap))
+                    }
                 }
+            } catch (_: SecurityException) {
+                permissionError = true
+            } catch (_: Exception) {
+                loadError = true
             }
-        } catch (_: SecurityException) {
-            action("🔒", "Permiso requerido", "Autoriza el acceso a tus fotografías o videos") { requestMediaPermission() }
-            return
-        }
-        if (count == 0) infoCard(if (video) "Aún no hay videos para mostrar." else "Aún no hay fotografías para mostrar.")
-        else content.addView(grid, matchWrap())
+
+            mainHandler.post {
+                // Ignorar resultados de una pestaña anterior o de una carga reemplazada.
+                if (token != mediaLoadToken || section != if (video) "Videos" else "Fotos") return@post
+                content.removeAllViews()
+                val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                listOf("Inicio", "Fotos", "Videos", "Documentos", "Más").forEach { item ->
+                    val b = TextView(this).apply {
+                        text = item; textSize = 13f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                        setTextColor(if (section == item) Color.WHITE else muted)
+                        background = rounded(if (section == item) accent else Color.WHITE, 20)
+                        setPadding(dp(14), dp(11), dp(14), dp(11)); minHeight = dp(42)
+                        setOnClickListener { section = item; render() }
+                    }
+                    val p = LinearLayout.LayoutParams(-2, -2); p.marginEnd = dp(7); nav.addView(b, p)
+                }
+                content.addView(nav, matchWrap().apply { bottomMargin = dp(20) })
+                sectionHeading(if (video) "Tus videos" else "Tus fotografías", "Contenido multimedia disponible en este dispositivo")
+
+                if (permissionError) {
+                    action("🔒", "Permiso requerido", "Autoriza el acceso a tus fotografías o videos") { requestMediaPermission() }
+                    return@post
+                }
+                if (loadError) {
+                    infoCard("No se pudieron cargar los archivos. Intenta nuevamente.")
+                    action("↻", "Volver a intentar", "Actualizar la galería") { render() }
+                    return@post
+                }
+                if (entries.isEmpty()) {
+                    infoCard(if (video) "Aún no hay videos para mostrar." else "Aún no hay fotografías para mostrar.")
+                    return@post
+                }
+                val grid = GridLayout(this).apply { columnCount = 3; useDefaultMargins = false }
+                entries.forEach { entry ->
+                    val cell = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(3), dp(3), dp(3), dp(8))
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener { openMedia(entry.uri, video) }
+                    }
+                    val thumb = ImageView(this).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        background = rounded(Color.rgb(230,232,240), 10)
+                        if (entry.bitmap != null) setImageBitmap(entry.bitmap)
+                        else setImageResource(android.R.drawable.ic_menu_gallery)
+                    }
+                    cell.addView(thumb, LinearLayout.LayoutParams(-1, dp(112)))
+                    cell.addView(label(entry.name, 10f, muted, false).apply {
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        setPadding(dp(3), dp(4), dp(3), 0)
+                    })
+                    val params = GridLayout.LayoutParams().apply {
+                        width = 0
+                        height = -2
+                        columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                    }
+                    grid.addView(cell, params)
+                }
+                content.addView(grid, matchWrap())
+                if (entries.size == 120) note("Mostrando los 120 archivos más recientes para mantener la aplicación rápida.")
+            }
+        }.start()
     }
 
     private fun pickDocuments(mimeTypes: Array<String>?) {
