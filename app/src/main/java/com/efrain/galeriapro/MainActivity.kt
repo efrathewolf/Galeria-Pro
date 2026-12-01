@@ -56,6 +56,8 @@ class MainActivity : Activity() {
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         render()
+        // Solicitar acceso desde el primer inicio, no esperar a que el usuario entre a una pestaña.
+        if (!hasAnyMediaPermission()) requestMediaPermission()
     }
 
     private fun render() {
@@ -101,7 +103,7 @@ class MainActivity : Activity() {
 
     private fun showMedia(video: Boolean) {
         sectionHeading(if (video) "Tus videos" else "Tus fotografías", "Contenido multimedia disponible en este dispositivo")
-        if (!hasMediaPermission()) {
+        if (!hasMediaPermission(video)) {
             action("🔒", "Dar permiso para ver archivos", "Android necesita tu autorización para mostrar tu contenido") { requestMediaPermission() }
             return
         }
@@ -150,15 +152,41 @@ class MainActivity : Activity() {
         } catch (_: Exception) { Toast.makeText(this, "No se pudo abrir este archivo.", Toast.LENGTH_SHORT).show() }
     }
 
-    private fun hasMediaPermission(): Boolean {
-        val permissions = if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
-            else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-        return permissions.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+    private fun hasAnyMediaPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= 33) {
+            checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED ||
+                (Build.VERSION.SDK_INT >= 34 && checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED)
+        } else {
+            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun hasMediaPermission(video: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return if (video) {
+                checkSelfPermission(Manifest.permission.READ_MEDIA_VIDEO) == PackageManager.PERMISSION_GRANTED
+            } else {
+                checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) == PackageManager.PERMISSION_GRANTED ||
+                    (Build.VERSION.SDK_INT >= 34 && checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED)
+            }
+        }
+        return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun requestMediaPermission() {
-        val permissions = if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
-            else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        val permissions = when {
+            Build.VERSION.SDK_INT >= 34 -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            )
+            Build.VERSION.SDK_INT >= 33 -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO
+            )
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
         requestPermissions(permissions, requestMedia)
     }
 
