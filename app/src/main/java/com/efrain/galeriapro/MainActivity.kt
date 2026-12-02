@@ -741,8 +741,6 @@ class MainActivity : Activity() {
             val cell = LinearLayout(parent.context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(3), dp(3), dp(3), dp(8))
-                isClickable = true
-                isFocusable = true
             }
             val thumb = ImageView(parent.context).apply {
                 scaleType = ImageView.ScaleType.CENTER_CROP
