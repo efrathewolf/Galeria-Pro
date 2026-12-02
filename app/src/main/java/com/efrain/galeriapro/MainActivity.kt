@@ -414,7 +414,7 @@ class MainActivity : Activity() {
 
         inner class Holder(view: View) : RecyclerView.ViewHolder(view) {
             val thumb: ImageView = (view as LinearLayout).getChildAt(0) as ImageView
-            val name: TextView = view.getChildAt(1) as TextView
+            val name: TextView = (view as LinearLayout).getChildAt(1) as TextView
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
@@ -663,7 +663,7 @@ class MainActivity : Activity() {
             .setItems(arrayOf("Abrir", "Compartir", "Eliminar")) { _, which ->
                 when (which) {
                     0 -> openMedia(entry, video)
-                    1 -> shareMedia(entry, video)
+                    1 -> shareMedia(entry.uri, video)
                     2 -> confirmDelete(entry.uri, entry.name)
                 }
             }
