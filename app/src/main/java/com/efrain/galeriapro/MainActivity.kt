@@ -2,6 +2,7 @@ package com.efrain.galeriapro
 
 import android.Manifest
 import android.app.Activity
+import androidx.appcompat.app.AppCompatActivity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.ContentUris
@@ -54,7 +55,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
     private lateinit var content: LinearLayout
     private lateinit var navBar: LinearLayout
     private lateinit var scrollView: ScrollView
@@ -570,7 +571,8 @@ class MainActivity : Activity() {
                     thumbMemCache.evictAll()
                     Toast.makeText(this, "Caché limpiada: " + deleted + " miniaturas", Toast.LENGTH_SHORT).show()
                 }
-                infoCard("Galería Pro - versión " + BuildConfig.VERSION_NAME + " - Tus archivos nunca salen de tu teléfono. La app no requiere cuenta ni sube nada a servidores.")
+                val appVersion = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0" } catch (_: Exception) { "1.0" }
+                infoCard("Galería Pro - versión " + appVersion + " - Tus archivos nunca salen de tu teléfono. La app no requiere cuenta ni sube nada a servidores.")
             }
             "Álbumes" -> {
                 sectionHeading("Álbumes", "Tus fotos y videos por carpeta y por mes.")
@@ -745,7 +747,7 @@ class MainActivity : Activity() {
                 entries.removeAll { trashed.contains(it.id) }
                 if (mode != 4) {
                     val priv = privateIds()
-                    entries.removeAll { priv.contains(it.id) }
+                    entries.removeAll { priv.contains(it.id.toString()) }
                 }
             } catch (_: SecurityException) {
                 permissionError = true
@@ -1245,7 +1247,7 @@ class MainActivity : Activity() {
                 val trashed = trashIds()
                 entries.removeAll { trashed.contains(it.id) }
                 val priv = privateIds()
-                entries.removeAll { priv.contains(it.id) }
+                entries.removeAll { priv.contains(it.id.toString()) }
             } catch (_: Exception) {
             }
             val byBucket = LinkedHashMap<String, MutableList<MediaEntry>>()
@@ -1373,7 +1375,7 @@ class MainActivity : Activity() {
                 val trashed = trashIds()
                 entries.removeAll { trashed.contains(it.id) }
                 val priv = privateIds()
-                entries.removeAll { priv.contains(it.id) }
+                entries.removeAll { priv.contains(it.id.toString()) }
             } catch (_: Exception) {
             }
             val groups = entries.filter { it.size > 0 }
