@@ -45,6 +45,15 @@ class MainActivity : Activity() {
     private val requestMedia = 41
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var mediaLoadToken = 0
+    private lateinit var scrollView: ScrollView
+    private val PAGE_SIZE = 120
+    private var mediaLimit = 120
+    private var mediaHasMore = false
+    private var mediaTotal = 0
+    private var mediaLoadingMore = false
+    private var mediaVideo = false
+    private var mediaSearchText = ""
+    private var mediaSortMode = 0
     private data class MediaEntry(val uri: Uri, val name: String, val dateAdded: Long, val bitmap: Bitmap?)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -64,8 +73,19 @@ class MainActivity : Activity() {
         header.addView(brand)
         root.addView(header)
         val scroll = ScrollView(this)
+        scrollView = scroll
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(18), dp(18), dp(28)) }
         scroll.addView(content)
+        scroll.setOnScrollChangeListener { _, _, scrollY, _, _ ->
+            if ((section == "Fotos" || section == "Videos") && mediaHasMore && !mediaLoadingMore) {
+                val bottom = content.height - scroll.height - scrollY
+                if (bottom <= dp(300)) {
+                    mediaLoadingMore = true
+                    mediaLimit += PAGE_SIZE
+                    showMedia(mediaVideo, mediaLimit)
+                }
+            }
+        }
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         render()
@@ -125,7 +145,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showMedia(video: Boolean) {
+    private fun showMedia(video: Boolean, limit: Int = PAGE_SIZE) {
+        mediaVideo = video
+        mediaLimit = limit
+        if (limit == PAGE_SIZE) {
+            mediaSearchText = ""
+            mediaSortMode = 0
+        }
         sectionHeading(if (video) "Tus videos" else "Tus fotografías", "Contenido multimedia disponible en este dispositivo")
         if (!hasMediaPermission(video)) {
             action("🔒", "Dar permiso para ver archivos", "Android necesita tu autorización para mostrar tu contenido") { requestMediaPermission() }
@@ -147,8 +173,11 @@ class MainActivity : Activity() {
                     val idIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
                     val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
                     val dateIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
-                    // Mostrar primero los 120 archivos más recientes para evitar consumir demasiada memoria.
-                    while (cursor.moveToNext() && entries.size < 120) {
+                    // Cargar solo hasta el límite actual (120, 240, 360...) para mantener la app rápida.
+                    // El total de archivos se guarda para saber si quedan más por cargar.
+                    mediaTotal = cursor.count
+                    mediaHasMore = mediaTotal > limit
+                    while (cursor.moveToNext() && entries.size < limit) {
                         val id = cursor.getLong(idIndex)
                         val uri = ContentUris.withAppendedId(collection, id)
                         val filename = if (nameIndex >= 0) cursor.getString(nameIndex) ?: "" else ""
@@ -172,7 +201,10 @@ class MainActivity : Activity() {
 
             mainHandler.post {
                 // Ignorar resultados de una pestaña anterior o de una carga reemplazada.
-                if (token != mediaLoadToken || section != if (video) "Videos" else "Fotos") return@post
+                if (token != mediaLoadToken || section != if (video) "Videos" else "Fotos") {
+                    mediaLoadingMore = false
+                    return@post
+                }
                 content.removeAllViews()
                 val nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
                 listOf("Inicio", "Fotos", "Videos", "Documentos", "Más").forEach { item ->
@@ -203,6 +235,7 @@ class MainActivity : Activity() {
                 }
                 val search = EditText(this).apply {
                     hint = "Buscar por nombre…"
+                    setText(mediaSearchText)
                     textSize = 14f
                     setSingleLine(true)
                     setPadding(dp(14), dp(10), dp(14), dp(10))
@@ -211,7 +244,7 @@ class MainActivity : Activity() {
                 content.addView(search, matchWrap().apply { bottomMargin = dp(10) })
                 val sortBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
                 val grid = GridLayout(this).apply { columnCount = 3; useDefaultMargins = false }
-                var sortMode = 0
+                var sortMode = mediaSortMode
                 fun drawGrid(filter: String) {
                     grid.removeAllViews()
                     val filtered = entries.filter { it.name.contains(filter, ignoreCase = true) }.let { list ->
@@ -266,6 +299,7 @@ class MainActivity : Activity() {
                         setPadding(dp(9), dp(9), dp(9), dp(9))
                         setOnClickListener {
                             sortMode = index
+                            mediaSortMode = index
                             for (i in 0 until sortBar.childCount) {
                                 val item = sortBar.getChildAt(i) as? TextView
                                 item?.setTextColor(if (i == sortMode) Color.WHITE else muted)
@@ -282,11 +316,38 @@ class MainActivity : Activity() {
                 content.addView(grid, matchWrap())
                 search.addTextChangedListener(object : TextWatcher {
                     override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { drawGrid(s?.toString().orEmpty()) }
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { mediaSearchText = s?.toString().orEmpty(); drawGrid(mediaSearchText) }
                     override fun afterTextChanged(s: Editable?) {}
                 })
-                drawGrid("")
-                if (entries.size == 120) note("Mostrando los 120 archivos más recientes para mantener la aplicación rápida. Mantén pulsado un archivo para compartirlo o eliminarlo.")
+                drawGrid(mediaSearchText)
+                mediaLoadingMore = false
+                if (mediaHasMore) {
+                    note("Mostrando " + entries.size + " de " + mediaTotal + " archivos. Baja hasta el final para cargar más, o usa el botón.")
+                    val more = TextView(this).apply {
+                        text = "Cargar " + PAGE_SIZE + " más (" + entries.size + " de " + mediaTotal + ")"
+                        textSize = 15f
+                        typeface = Typeface.DEFAULT_BOLD
+                        gravity = Gravity.CENTER
+                        setTextColor(Color.WHITE)
+                        background = rounded(accent, 20)
+                        setPadding(dp(14), dp(14), dp(14), dp(14))
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            if (!mediaLoadingMore) {
+                                mediaLoadingMore = true
+                                mediaLimit += PAGE_SIZE
+                                showMedia(video, mediaLimit)
+                            }
+                        }
+                    }
+                    content.addView(more, matchWrap().apply { topMargin = dp(14) })
+                    if (mediaLimit > PAGE_SIZE) scrollView.post { scrollView.scrollTo(0, content.height) }
+                } else if (mediaTotal > PAGE_SIZE) {
+                    note("Mostrando todos los " + entries.size + " archivos. Mantén pulsado un archivo para compartirlo o eliminarlo.")
+                } else {
+                    note("Mantén pulsado un archivo para compartirlo o eliminarlo.")
+                }
             }
         }.start()
     }
