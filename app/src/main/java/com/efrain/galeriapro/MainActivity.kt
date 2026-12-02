@@ -40,6 +40,8 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
 import java.io.File
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -66,7 +68,20 @@ class MainActivity : Activity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var mediaLoadToken = 0
     private val PAGE_SIZE = 120
-    private data class MediaEntry(val id: Long, val uri: Uri, val name: String, val dateAdded: Long)
+    private data class MediaEntry(val id: Long, val uri: Uri, val name: String, val dateAdded: Long, val bucket: String = "", val size: Long = 0L, val width: Int = 0, val height: Int = 0, val mime: String = "", val isVideo: Boolean = false)
+    private var mediaMode = 0
+    private var albumBucket: String? = null
+    private var albumMonth: String? = null
+    private var formatFilter = ""
+    private var sizeFilter = 0
+    private var dateFilter = 0
+    private var selectionMode = false
+    private val selectedIds = mutableSetOf<Long>()
+    private lateinit var selectionBar: LinearLayout
+    private lateinit var selectionCount: TextView
+    private lateinit var filterBar: LinearLayout
+    private var pendingTrashDelete = mutableListOf<Long>()
+    private val trashDays = 30L
     private val allEntries = mutableListOf<MediaEntry>()
     private val filteredEntries = mutableListOf<MediaEntry>()
     private var visibleCount = PAGE_SIZE
@@ -88,6 +103,12 @@ class MainActivity : Activity() {
         if (savedInstanceState != null) {
             section = savedInstanceState.getString("section", "Inicio")
             mediaVideo = savedInstanceState.getBoolean("mediaVideo", false)
+            mediaMode = savedInstanceState.getInt("mediaMode", 0)
+            albumBucket = savedInstanceState.getString("albumBucket")
+            albumMonth = savedInstanceState.getString("albumMonth")
+            formatFilter = savedInstanceState.getString("formatFilter", "")
+            sizeFilter = savedInstanceState.getInt("sizeFilter", 0)
+            dateFilter = savedInstanceState.getInt("dateFilter", 0)
             visibleCount = savedInstanceState.getInt("visibleCount", PAGE_SIZE)
             searchText = savedInstanceState.getString("searchText", "")
             sortMode = savedInstanceState.getInt("sortMode", 0)
@@ -134,6 +155,21 @@ class MainActivity : Activity() {
         mediaContainer.addView(mediaSearch, matchWrap().apply { bottomMargin = dp(10) })
         mediaSortBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         mediaContainer.addView(mediaSortBar, matchWrap().apply { bottomMargin = dp(8) })
+        filterBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        mediaContainer.addView(filterBar, matchWrap().apply { bottomMargin = dp(8) })
+        selectionBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE; background = rounded(Color.WHITE, 16); setPadding(dp(10), dp(10), dp(10), dp(10)) }
+        selectionCount = label("0 seleccionados", 13f, ink, true)
+        selectionBar.addView(selectionCount, LinearLayout.LayoutParams(0, -2, 1f))
+        listOf("Compartir" to { shareSelected() }, "Favorito" to { favoriteSelected() }, "Papelera" to { trashSelected() }, "X" to { exitSelection() }).forEach { pair ->
+            val b = TextView(this).apply {
+                text = pair.first; textSize = 12f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                setTextColor(accent); setPadding(dp(8), dp(8), dp(8), dp(8))
+                isClickable = true; isFocusable = true
+                setOnClickListener { pair.second() }
+            }
+            selectionBar.addView(b)
+        }
+        mediaContainer.addView(selectionBar, matchWrap().apply { bottomMargin = dp(8) })
         mediaRecycler = RecyclerView(this).apply {
             layoutManager = GridLayoutManager(this@MainActivity, 3)
             setHasFixedSize(true)
@@ -175,10 +211,92 @@ class MainActivity : Activity() {
         super.onSaveInstanceState(outState)
         outState.putString("section", section)
         outState.putBoolean("mediaVideo", mediaVideo)
+        outState.putInt("mediaMode", mediaMode)
+        outState.putString("albumBucket", albumBucket)
+        outState.putString("albumMonth", albumMonth)
+        outState.putString("formatFilter", formatFilter)
+        outState.putInt("sizeFilter", sizeFilter)
+        outState.putInt("dateFilter", dateFilter)
         outState.putInt("visibleCount", visibleCount)
         outState.putString("searchText", searchText)
         outState.putInt("sortMode", sortMode)
         mediaRecycler.layoutManager?.onSaveInstanceState()?.let { outState.putParcelable("recyclerState", it) }
+    }
+
+    private fun prefs() = getSharedPreferences("galeria_pro", MODE_PRIVATE)
+
+    private fun favoriteIds(): MutableSet<String> {
+        return prefs().getStringSet("favorites", emptySet())?.toMutableSet() ?: mutableSetOf()
+    }
+
+    private fun isFavorite(id: Long): Boolean = favoriteIds().contains(id.toString())
+
+    private fun toggleFavorite(id: Long) {
+        val set = favoriteIds()
+        if (set.contains(id.toString())) set.remove(id.toString()) else set.add(id.toString())
+        prefs().edit().putStringSet("favorites", set).apply()
+    }
+
+    private fun trashArray(): JSONArray {
+        return try { JSONArray(prefs().getString("trash", "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
+    }
+
+    private fun trashIds(): Set<Long> {
+        val ids = mutableSetOf<Long>()
+        val arr = trashArray()
+        for (i in 0 until arr.length()) {
+            try { ids.add(arr.getJSONObject(i).getLong("id")) } catch (_: Exception) { }
+        }
+        return ids
+    }
+
+    private fun saveTrash(arr: JSONArray) {
+        prefs().edit().putString("trash", arr.toString()).apply()
+    }
+
+    private fun moveToTrash(entries: List<MediaEntry>) {
+        val arr = trashArray()
+        val now = System.currentTimeMillis()
+        for (e in entries) {
+            var exists = false
+            for (i in 0 until arr.length()) {
+                try { if (arr.getJSONObject(i).getLong("id") == e.id) exists = true } catch (_: Exception) { }
+            }
+            if (!exists) {
+                val obj = JSONObject()
+                obj.put("id", e.id)
+                obj.put("uri", e.uri.toString())
+                obj.put("name", e.name)
+                obj.put("dateAdded", e.dateAdded)
+                obj.put("deletedAt", now)
+                arr.put(obj)
+            }
+        }
+        saveTrash(arr)
+    }
+
+    private fun restoreFromTrash(id: Long) {
+        val arr = trashArray()
+        val kept = JSONArray()
+        for (i in 0 until arr.length()) {
+            try { if (arr.getJSONObject(i).getLong("id") != id) kept.put(arr.getJSONObject(i)) } catch (_: Exception) { }
+        }
+        saveTrash(kept)
+    }
+
+    private fun trashDaysLeft(deletedAt: Long): Int {
+        val left = trashDays - (System.currentTimeMillis() - deletedAt) / 86400000L
+        return if (left < 0) 0 else left.toInt()
+    }
+
+    private fun formatSize(bytes: Long): String {
+        return if (bytes < 1024) bytes.toString() + " B"
+        else if (bytes < 1024 * 1024) String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        else String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
+    }
+
+    private fun formatDate(timestampSeconds: Long): String {
+        return SimpleDateFormat("dd MMM yyyy HH:mm", Locale("es", "ES")).format(Date(timestampSeconds * 1000))
     }
 
     private fun installCrashHandler() {
@@ -208,10 +326,16 @@ class MainActivity : Activity() {
             }
             val p = LinearLayout.LayoutParams(-2, -2); p.marginEnd = dp(7); navBar.addView(b, p)
         }
-        if (section == "Fotos" || section == "Videos") {
+        if (section == "Fotos" || section == "Videos" || section == "Álbum" || section == "Favoritos") {
             scrollView.visibility = View.GONE
             mediaContainer.visibility = View.VISIBLE
-            showMedia(section == "Videos")
+            val mode = when (section) {
+                "Videos" -> 1
+                "Álbum" -> 2
+                "Favoritos" -> 3
+                else -> 0
+            }
+            showMedia(mode)
             return
         }
         mediaContainer.visibility = View.GONE
@@ -228,10 +352,26 @@ class MainActivity : Activity() {
                 action("▦", "Todas las fotografías", "Ver imágenes en miniatura") { section = "Fotos"; render() }
                 action("▶", "Todos los videos", "Ver videos guardados") { section = "Videos"; render() }
                 action("▤", "Organizar documentos", "Abrir PDF, Word, Excel, PowerPoint y más") { section = "Documentos"; render() }
+                action("▦", "Álbumes", "Ver por carpeta y por mes") { section = "Álbumes"; render() }
+                action("♥", "Favoritos", "Tus fotos y videos marcados") { section = "Favoritos"; render() }
+                action("🗑", "Papelera", "Restaurar o eliminar para siempre") { section = "Papelera"; render() }
+                action("⧉", "Duplicados", "Encontrar copias y liberar espacio") { section = "Duplicados"; render() }
                 val crash = File(filesDir, "crash-log.txt")
                 if (crash.exists()) {
                     note("La app se cerró de forma inesperada la última vez. Puedes compartir el reporte desde la sección Más.")
                 }
+            }
+            "Álbumes" -> {
+                sectionHeading("Álbumes", "Tus fotos y videos por carpeta y por mes.")
+                loadAlbums()
+            }
+            "Papelera" -> {
+                sectionHeading("Papelera", "Los archivos aquí se guardan 30 días. Puedes restaurarlos o eliminarlos para siempre.")
+                showTrash()
+            }
+            "Duplicados" -> {
+                sectionHeading("Duplicados", "Copias con el mismo nombre y tamaño. Conservamos la más reciente y el resto va a la papelera.")
+                loadDuplicates()
             }
             "Documentos" -> {
                 sectionHeading("Organizar documentos", "Accesos por tipo para localizar y abrir tus archivos. Los documentos permanecen en tu teléfono.")
@@ -252,6 +392,9 @@ class MainActivity : Activity() {
                     Toast.makeText(this, "Correo copiado", Toast.LENGTH_SHORT).show()
                 }
                 action("↗", "Abrir PayPal", "Ir al sitio oficial") { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.paypal.com/"))) }
+                action("♥", "Favoritos", "Tus fotos y videos marcados") { section = "Favoritos"; render() }
+                action("🗑", "Papelera", "Restaurar o eliminar para siempre") { section = "Papelera"; render() }
+                action("⧉", "Duplicados", "Encontrar copias y liberar espacio") { section = "Duplicados"; render() }
                 val crash = File(filesDir, "crash-log.txt")
                 if (crash.exists()) {
                     action("⚠", "Compartir reporte de fallo", "Enviar el registro del último cierre inesperado") {
@@ -267,18 +410,59 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showMedia(video: Boolean) {
-        if (mediaVideo != video) {
-            mediaVideo = video
+    private fun queryMedia(collection: Uri, isVideo: Boolean, out: MutableList<MediaEntry>) {
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.DATE_ADDED,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.WIDTH,
+            MediaStore.MediaColumns.HEIGHT,
+            MediaStore.MediaColumns.MIME_TYPE
+        )
+        val sort = MediaStore.MediaColumns.DATE_ADDED + " DESC"
+        contentResolver.query(collection, projection, null, null, sort)?.use { cursor ->
+            val idIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+            val dateIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
+            val bucketIndex = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+            val sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+            val widthIndex = cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+            val heightIndex = cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+            val mimeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(idIndex)
+                val uri = ContentUris.withAppendedId(collection, id)
+                val filename = if (nameIndex >= 0) cursor.getString(nameIndex) ?: "" else ""
+                val date = if (dateIndex >= 0) cursor.getLong(dateIndex) else 0L
+                val bucket = if (bucketIndex >= 0) cursor.getString(bucketIndex) ?: "" else ""
+                val size = if (sizeIndex >= 0) cursor.getLong(sizeIndex) else 0L
+                val width = if (widthIndex >= 0) cursor.getInt(widthIndex) else 0
+                val height = if (heightIndex >= 0) cursor.getInt(heightIndex) else 0
+                val mime = if (mimeIndex >= 0) cursor.getString(mimeIndex) ?: "" else ""
+                out.add(MediaEntry(id, uri, filename, date, bucket, size, width, height, mime, isVideo))
+            }
+        }
+    }
+
+    private fun showMedia(mode: Int) {
+        if (mediaMode != mode) {
+            mediaMode = mode
             visibleCount = PAGE_SIZE
             searchText = ""
             sortMode = 0
+            formatFilter = ""
+            sizeFilter = 0
+            dateFilter = 0
+            exitSelection()
             suppressSearch = true
             mediaSearch.setText("")
             suppressSearch = false
         }
-        mediaVideo = video
-        if (!hasMediaPermission(video)) {
+        mediaMode = mode
+        mediaVideo = mode == 1
+        if (!hasAnyMediaPermission()) {
             mediaAdapter.setItems(emptyList())
             mediaCount.text = "Da permiso para ver tus archivos."
             mediaMore.visibility = View.GONE
@@ -295,20 +479,31 @@ class MainActivity : Activity() {
             var permissionError = false
             var loadError = false
             try {
-                val collection = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-                val projection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATE_ADDED)
-                val sort = MediaStore.MediaColumns.DATE_ADDED + " DESC"
-                contentResolver.query(collection, projection, null, null, sort)?.use { cursor ->
-                    val idIndex = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
-                    val nameIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
-                    val dateIndex = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
-                    while (cursor.moveToNext()) {
-                        val id = cursor.getLong(idIndex)
-                        val uri = ContentUris.withAppendedId(collection, id)
-                        val filename = if (nameIndex >= 0) cursor.getString(nameIndex) ?: "" else ""
-                        entries.add(MediaEntry(id, uri, filename, if (dateIndex >= 0) cursor.getLong(dateIndex) else 0L))
+                when (mode) {
+                    0 -> queryMedia(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false, entries)
+                    1 -> queryMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, entries)
+                    2 -> {
+                        queryMedia(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false, entries)
+                        queryMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, entries)
+                        val filtered = entries.filter { e ->
+                            val bucketOk = albumBucket == null || e.bucket == albumBucket
+                            val monthOk = albumMonth == null || SimpleDateFormat("yyyy-MM", Locale.US).format(Date(e.dateAdded * 1000)) == albumMonth
+                            bucketOk && monthOk
+                        }
+                        entries.clear()
+                        entries.addAll(filtered.sortedByDescending { it.dateAdded })
+                    }
+                    3 -> {
+                        queryMedia(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false, entries)
+                        queryMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, entries)
+                        val favs = favoriteIds()
+                        val filtered = entries.filter { favs.contains(it.id.toString()) }
+                        entries.clear()
+                        entries.addAll(filtered.sortedByDescending { it.dateAdded })
                     }
                 }
+                val trashed = trashIds()
+                entries.removeAll { trashed.contains(it.id) }
             } catch (_: SecurityException) {
                 permissionError = true
             } catch (_: Exception) {
@@ -316,7 +511,7 @@ class MainActivity : Activity() {
             }
             mainHandler.post {
                 mediaLoading = false
-                if (token != mediaLoadToken || (section != "Fotos" && section != "Videos")) return@post
+                if (token != mediaLoadToken || (section != "Fotos" && section != "Videos" && section != "Álbum" && section != "Favoritos")) return@post
                 if (permissionError) {
                     mediaCount.text = "Permiso requerido. Autoriza el acceso a tus fotografías o videos."
                     return@post
@@ -333,6 +528,7 @@ class MainActivity : Activity() {
                     suppressSearch = false
                 }
                 buildSortBar()
+                buildFilterBar()
                 applyFilterAndSort()
                 pendingRecyclerState?.let {
                     mediaRecycler.layoutManager?.onRestoreInstanceState(it)
@@ -340,6 +536,105 @@ class MainActivity : Activity() {
                 }
             }
         }.start()
+    }
+
+    private fun buildFilterBar() {
+        filterBar.removeAllViews()
+        val formatLabels = listOf("Formato: todos", "Formato: JPG", "Formato: PNG", "Formato: WEBP", "Formato: MP4", "Formato: MOV")
+        val formatValues = listOf("", "jpg", "png", "webp", "mp4", "mov")
+        val sizeLabels = listOf("Tamaño: todos", "Menos de 1 MB", "1 a 10 MB", "Más de 10 MB")
+        val dateLabels = listOf("Fecha: todas", "Hoy", "Esta semana", "Este mes", "Este año")
+        val chips = listOf(
+            Pair(formatLabels[formatValues.indexOf(formatFilter)], { formatFilter = formatValues[(formatValues.indexOf(formatFilter) + 1) % formatValues.size] }),
+            Pair(sizeLabels[sizeFilter], { sizeFilter = (sizeFilter + 1) % sizeLabels.size }),
+            Pair(dateLabels[dateFilter], { dateFilter = (dateFilter + 1) % dateLabels.size })
+        )
+        chips.forEach { chip ->
+            val b = TextView(this).apply {
+                text = chip.first
+                textSize = 11f
+                gravity = Gravity.CENTER
+                setTextColor(muted)
+                background = rounded(Color.WHITE, 16)
+                setPadding(dp(9), dp(9), dp(9), dp(9))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    chip.second()
+                    visibleCount = PAGE_SIZE
+                    buildFilterBar()
+                    applyFilterAndSort()
+                }
+            }
+            filterBar.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(5) })
+        }
+    }
+
+    private fun updateSelectionBar() {
+        if (selectionMode) {
+            selectionBar.visibility = View.VISIBLE
+            selectionCount.text = selectedIds.size.toString() + " seleccionados"
+        } else {
+            selectionBar.visibility = View.GONE
+        }
+    }
+
+    private fun exitSelection() {
+        selectionMode = false
+        selectedIds.clear()
+        updateSelectionBar()
+        if (::mediaAdapter.isInitialized) mediaAdapter.notifyDataSetChanged()
+    }
+
+    private fun toggleSelection(entry: MediaEntry, position: Int) {
+        if (selectedIds.contains(entry.id)) selectedIds.remove(entry.id) else selectedIds.add(entry.id)
+        if (selectedIds.isEmpty()) {
+            exitSelection()
+        } else {
+            updateSelectionBar()
+            mediaAdapter.notifyItemChanged(position)
+        }
+    }
+
+    private fun selectedEntries(): List<MediaEntry> {
+        return filteredEntries.filter { selectedIds.contains(it.id) }
+    }
+
+    private fun shareSelected() {
+        val entries = selectedEntries()
+        if (entries.isEmpty()) return
+        try {
+            val uris = ArrayList<Uri>()
+            entries.forEach { uris.add(it.uri) }
+            val allVideo = entries.all { it.isVideo }
+            val allImage = entries.all { !it.isVideo }
+            val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = if (allVideo) "video/*" else if (allImage) "image/*" else "*/*"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                clipData = android.content.ClipData.newUri(contentResolver, "Galería Pro", uris[0])
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, "Compartir " + entries.size + " archivos"))
+        } catch (_: Exception) {
+            Toast.makeText(this, "No se pudieron compartir estos archivos.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun favoriteSelected() {
+        val entries = selectedEntries()
+        if (entries.isEmpty()) return
+        entries.forEach { if (!isFavorite(it.id)) toggleFavorite(it.id) }
+        Toast.makeText(this, entries.size.toString() + " archivos marcados como favoritos", Toast.LENGTH_SHORT).show()
+        exitSelection()
+    }
+
+    private fun trashSelected() {
+        val entries = selectedEntries()
+        if (entries.isEmpty()) return
+        moveToTrash(entries)
+        Toast.makeText(this, entries.size.toString() + " archivos movidos a la papelera", Toast.LENGTH_SHORT).show()
+        exitSelection()
+        applyFilterAndSort()
     }
 
     private fun buildSortBar() {
@@ -366,7 +661,27 @@ class MainActivity : Activity() {
 
     private fun applyFilterAndSort() {
         filteredEntries.clear()
-        val list = allEntries.filter { it.name.contains(searchText, ignoreCase = true) }
+        val now = System.currentTimeMillis()
+        val dayStart = now - (now % 86400000L)
+        val list = allEntries.filter { e ->
+            val nameOk = e.name.contains(searchText, ignoreCase = true)
+            val formatOk = formatFilter.isEmpty() || e.name.lowercase().endsWith("." + formatFilter) || e.mime.lowercase().contains(formatFilter)
+            val sizeOk = when (sizeFilter) {
+                1 -> e.size < 1024 * 1024
+                2 -> e.size in 1024 * 1024 until 10 * 1024 * 1024
+                3 -> e.size >= 10 * 1024 * 1024
+                else -> true
+            }
+            val dateMs = e.dateAdded * 1000
+            val dateOk = when (dateFilter) {
+                1 -> dateMs >= dayStart
+                2 -> dateMs >= now - 7 * 86400000L
+                3 -> dateMs >= now - 30 * 86400000L
+                4 -> dateMs >= now - 365 * 86400000L
+                else -> true
+            }
+            nameOk && formatOk && sizeOk && dateOk
+        }
         val sorted = when (sortMode) {
             1 -> list.sortedBy { it.dateAdded }
             2 -> list.sortedBy { it.name.lowercase() }
@@ -377,7 +692,11 @@ class MainActivity : Activity() {
         mediaAdapter.setItems(visible)
         if (filteredEntries.isEmpty()) {
             mediaCount.text = if (allEntries.isEmpty()) {
-                if (mediaVideo) "Aún no hay videos para mostrar." else "Aún no hay fotografías para mostrar."
+                when (mediaMode) {
+                    1 -> "Aún no hay videos para mostrar."
+                    3 -> "Aún no tienes favoritos. Mantén pulsada una foto o video para marcarlo."
+                    else -> "Aún no hay fotografías para mostrar."
+                }
             } else {
                 "No se encontraron archivos."
             }
@@ -413,8 +732,9 @@ class MainActivity : Activity() {
         private var items: List<MediaEntry> = emptyList()
 
         inner class Holder(view: View) : RecyclerView.ViewHolder(view) {
-            val thumb: ImageView = (view as LinearLayout).getChildAt(0) as ImageView
-            val name: TextView = (view as LinearLayout).getChildAt(1) as TextView
+            val thumb: ImageView = ((view as android.widget.FrameLayout).getChildAt(0) as LinearLayout).getChildAt(0) as ImageView
+            val name: TextView = ((view as android.widget.FrameLayout).getChildAt(0) as LinearLayout).getChildAt(1) as TextView
+            val check: TextView = view.getChildAt(1) as TextView
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
@@ -435,7 +755,22 @@ class MainActivity : Activity() {
                 setPadding(dp(3), dp(4), dp(3), 0)
             }
             cell.addView(name)
-            return Holder(cell)
+            val root = android.widget.FrameLayout(parent.context)
+            root.addView(cell, android.widget.FrameLayout.LayoutParams(-1, -2))
+            val check = TextView(parent.context).apply {
+                text = "✓"
+                textSize = 16f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                background = rounded(accent, 20)
+                visibility = View.GONE
+            }
+            root.addView(check, android.widget.FrameLayout.LayoutParams(dp(30), dp(30)).apply {
+                gravity = Gravity.TOP or Gravity.END
+                setMargins(0, dp(6), dp(6), 0)
+            })
+            return Holder(root)
         }
 
         override fun onBindViewHolder(holder: Holder, position: Int) {
@@ -443,8 +778,26 @@ class MainActivity : Activity() {
             holder.itemView.tag = entry.id
             holder.name.text = entry.name
             holder.thumb.setImageResource(android.R.drawable.ic_menu_gallery)
-            holder.itemView.setOnClickListener { openMedia(entry, mediaVideo) }
-            holder.itemView.setOnLongClickListener { showMediaOptions(entry, mediaVideo); true }
+            holder.check.visibility = if (selectedIds.contains(entry.id)) View.VISIBLE else View.GONE
+            holder.thumb.alpha = if (selectedIds.contains(entry.id)) 0.6f else 1f
+            holder.itemView.setOnClickListener {
+                if (selectionMode) {
+                    toggleSelection(entry, holder.bindingAdapterPosition)
+                } else {
+                    openMedia(entry)
+                }
+            }
+            holder.itemView.setOnLongClickListener {
+                if (!selectionMode) {
+                    selectionMode = true
+                    selectedIds.add(entry.id)
+                    updateSelectionBar()
+                    notifyItemChanged(holder.bindingAdapterPosition)
+                } else {
+                    showMediaOptions(entry)
+                }
+                true
+            }
             loadThumb(entry, holder)
         }
 
@@ -476,7 +829,7 @@ class MainActivity : Activity() {
                 } else {
                     val loaded = if (Build.VERSION.SDK_INT >= 29) {
                         contentResolver.loadThumbnail(entry.uri, android.util.Size(232, 232), null)
-                    } else if (mediaVideo) {
+                    } else if (entry.isVideo) {
                         MediaStore.Video.Thumbnails.getThumbnail(contentResolver, entry.id, MediaStore.Video.Thumbnails.MINI_KIND, null)
                     } else {
                         MediaStore.Images.Thumbnails.getThumbnail(contentResolver, entry.id, MediaStore.Images.Thumbnails.MINI_KIND, null)
@@ -559,8 +912,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openMedia(entry: MediaEntry, video: Boolean) {
-        if (video) {
+    private fun openMedia(entry: MediaEntry) {
+        if (entry.isVideo) {
             try {
                 val viewer = Dialog(this)
                 val player = VideoView(this).apply {
@@ -619,6 +972,173 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun loadAlbums() {
+        infoCard("Cargando álbumes…")
+        Thread {
+            val entries = mutableListOf<MediaEntry>()
+            try {
+                queryMedia(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false, entries)
+                queryMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, entries)
+                val trashed = trashIds()
+                entries.removeAll { trashed.contains(it.id) }
+            } catch (_: Exception) {
+            }
+            val byBucket = LinkedHashMap<String, MutableList<MediaEntry>>()
+            val byMonth = LinkedHashMap<String, MutableList<MediaEntry>>()
+            for (e in entries) {
+                val bucket = if (e.bucket.isNotEmpty()) e.bucket else "Sin carpeta"
+                byBucket.getOrPut(bucket) { mutableListOf() }.add(e)
+                val month = SimpleDateFormat("yyyy-MM", Locale.US).format(Date(e.dateAdded * 1000))
+                byMonth.getOrPut(month) { mutableListOf() }.add(e)
+            }
+            mainHandler.post {
+                if (section != "Álbumes") return@post
+                content.removeAllViews()
+                sectionHeading("Álbumes", "Tus fotos y videos por carpeta y por mes.")
+                if (entries.isEmpty()) {
+                    infoCard("Aún no hay archivos para mostrar.")
+                    return@post
+                }
+                note("Por carpeta")
+                byBucket.entries.sortedByDescending { it.value.size }.take(12).forEach { pair ->
+                    action("📁", pair.key, pair.value.size.toString() + " archivos") {
+                        albumBucket = pair.key
+                        albumMonth = null
+                        section = "Álbum"
+                        render()
+                    }
+                }
+                note("Por mes")
+                byMonth.entries.sortedByDescending { it.key }.take(12).forEach { pair ->
+                    val title = try {
+                        val parsed = SimpleDateFormat("yyyy-MM", Locale.US).parse(pair.key)
+                        SimpleDateFormat("MMMM yyyy", Locale("es", "ES")).format(parsed ?: Date())
+                    } catch (_: Exception) { pair.key }
+                    action("📅", title, pair.value.size.toString() + " archivos") {
+                        albumBucket = null
+                        albumMonth = pair.key
+                        section = "Álbum"
+                        render()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun showTrash() {
+        val arr = trashArray()
+        if (arr.length() == 0) {
+            infoCard("La papelera está vacía.")
+            return
+        }
+        action("🗑", "Vaciar papelera", "Eliminar para siempre los " + arr.length() + " archivos") {
+            val uris = ArrayList<Uri>()
+            pendingTrashDelete.clear()
+            for (i in 0 until arr.length()) {
+                try {
+                    val obj = arr.getJSONObject(i)
+                    pendingTrashDelete.add(obj.getLong("id"))
+                    uris.add(Uri.parse(obj.getString("uri")))
+                } catch (_: Exception) { }
+            }
+            deleteForever(uris)
+        }
+        for (i in 0 until arr.length()) {
+            try {
+                val obj = arr.getJSONObject(i)
+                val id = obj.getLong("id")
+                val name = obj.getString("name")
+                val deletedAt = obj.getLong("deletedAt")
+                val days = trashDaysLeft(deletedAt)
+                val status = if (days == 0) "Vencido, se puede eliminar para siempre" else "Quedan " + days + " días"
+                action("🗑", name, status) {
+                    AlertDialog.Builder(this)
+                        .setTitle(name)
+                        .setItems(arrayOf("Restaurar", "Eliminar para siempre")) { _, which ->
+                            when (which) {
+                                0 -> {
+                                    restoreFromTrash(id)
+                                    Toast.makeText(this, "Archivo restaurado", Toast.LENGTH_SHORT).show()
+                                    render()
+                                }
+                                1 -> {
+                                    pendingTrashDelete.clear()
+                                    pendingTrashDelete.add(id)
+                                    deleteForever(arrayListOf(Uri.parse(obj.getString("uri"))))
+                                }
+                            }
+                        }
+                        .show()
+                }
+            } catch (_: Exception) { }
+        }
+    }
+
+    private fun deleteForever(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val request = MediaStore.createDeleteRequest(contentResolver, uris)
+                startIntentSenderForResult(request.intentSender, 54, null, 0, 0, 0)
+            } else {
+                var deleted = 0
+                uris.forEach { if (contentResolver.delete(it, null, null) > 0) deleted++ }
+                val arr = trashArray()
+                val kept = JSONArray()
+                for (i in 0 until arr.length()) {
+                    try { if (!pendingTrashDelete.contains(arr.getJSONObject(i).getLong("id"))) kept.put(arr.getJSONObject(i)) } catch (_: Exception) { }
+                }
+                saveTrash(kept)
+                pendingTrashDelete.clear()
+                Toast.makeText(this, "Eliminados para siempre: " + deleted, Toast.LENGTH_SHORT).show()
+                render()
+            }
+        } catch (_: Exception) {
+            Toast.makeText(this, "No se pudieron eliminar estos archivos.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun loadDuplicates() {
+        infoCard("Buscando duplicados…")
+        Thread {
+            val entries = mutableListOf<MediaEntry>()
+            try {
+                queryMedia(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false, entries)
+                queryMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, entries)
+                val trashed = trashIds()
+                entries.removeAll { trashed.contains(it.id) }
+            } catch (_: Exception) {
+            }
+            val groups = entries.filter { it.size > 0 }
+                .groupBy { it.size.toString() + "|" + it.name }
+                .filter { it.value.size > 1 }
+                .entries.sortedByDescending { (it.value.size - 1) * it.value[0].size }
+                .take(12)
+            mainHandler.post {
+                if (section != "Duplicados") return@post
+                content.removeAllViews()
+                sectionHeading("Duplicados", "Copias con el mismo nombre y tamaño. Conservamos la más reciente y el resto va a la papelera.")
+                if (groups.isEmpty()) {
+                    infoCard("No se encontraron duplicados.")
+                    return@post
+                }
+                var totalFreed = 0L
+                groups.forEach { group ->
+                    val list = group.value.sortedByDescending { it.dateAdded }
+                    val freed = (list.size - 1) * list[0].size
+                    totalFreed += freed
+                    action("⧉", list[0].name, list.size.toString() + " copias - se liberan " + formatSize(freed)) {
+                        val copies = list.drop(1)
+                        moveToTrash(copies)
+                        Toast.makeText(this, copies.size.toString() + " copias movidas a la papelera", Toast.LENGTH_SHORT).show()
+                        render()
+                    }
+                }
+                note("En total se pueden liberar " + formatSize(totalFreed) + " moviendo las copias a la papelera.")
+            }
+        }.start()
+    }
+
     private fun pickDocuments(mimeTypes: Array<String>?) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -633,6 +1153,20 @@ class MainActivity : Activity() {
     @Deprecated("Uses Android document picker result")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 54) {
+            if (resultCode == RESULT_OK) {
+                val arr = trashArray()
+                val kept = JSONArray()
+                for (i in 0 until arr.length()) {
+                    try { if (!pendingTrashDelete.contains(arr.getJSONObject(i).getLong("id"))) kept.put(arr.getJSONObject(i)) } catch (_: Exception) { }
+                }
+                saveTrash(kept)
+                pendingTrashDelete.clear()
+                Toast.makeText(this, "Eliminado para siempre", Toast.LENGTH_SHORT).show()
+                render()
+            }
+            return
+        }
         if (requestCode == 53) {
             if (resultCode == RESULT_OK) {
                 Toast.makeText(this, "Archivo eliminado", Toast.LENGTH_SHORT).show()
@@ -657,16 +1191,43 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showMediaOptions(entry: MediaEntry, video: Boolean) {
+    private fun showMediaOptions(entry: MediaEntry) {
+        val video = entry.isVideo
+        val favLabel = if (isFavorite(entry.id)) "Quitar de favoritos" else "Marcar como favorito"
         AlertDialog.Builder(this)
             .setTitle(entry.name.ifBlank { if (video) "Video" else "Fotografía" })
-            .setItems(arrayOf("Abrir", "Compartir", "Eliminar")) { _, which ->
+            .setItems(arrayOf("Abrir", "Compartir", "Mover a la papelera", favLabel, "Detalles")) { _, which ->
                 when (which) {
-                    0 -> openMedia(entry, video)
+                    0 -> openMedia(entry)
                     1 -> shareMedia(entry.uri, video)
-                    2 -> confirmDelete(entry.uri, entry.name)
+                    2 -> {
+                        moveToTrash(listOf(entry))
+                        Toast.makeText(this, "Movido a la papelera", Toast.LENGTH_SHORT).show()
+                        applyFilterAndSort()
+                    }
+                    3 -> {
+                        toggleFavorite(entry.id)
+                        Toast.makeText(this, if (isFavorite(entry.id)) "Marcado como favorito" else "Quitado de favoritos", Toast.LENGTH_SHORT).show()
+                    }
+                    4 -> showDetails(entry)
                 }
             }
+            .show()
+    }
+
+    private fun showDetails(entry: MediaEntry) {
+        val resolution = if (entry.width > 0 && entry.height > 0) entry.width.toString() + " x " + entry.height + " px" else "No disponible"
+        val text = "Nombre: " + entry.name +
+            " - Tipo: " + (if (entry.mime.isNotEmpty()) entry.mime else if (entry.isVideo) "video" else "imagen") +
+            " - Tamaño: " + formatSize(entry.size) +
+            " - Resolución: " + resolution +
+            " - Fecha: " + formatDate(entry.dateAdded) +
+            " - Carpeta: " + (if (entry.bucket.isNotEmpty()) entry.bucket else "Sin carpeta") +
+            " - Favorito: " + (if (isFavorite(entry.id)) "sí" else "no")
+        AlertDialog.Builder(this)
+            .setTitle("Detalles del archivo")
+            .setMessage(text)
+            .setPositiveButton("Cerrar", null)
             .show()
     }
 
