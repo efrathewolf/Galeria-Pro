@@ -36,6 +36,12 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
+import android.text.InputFilter
+import android.text.InputType
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
+import java.security.MessageDigest
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
@@ -60,10 +66,14 @@ class MainActivity : Activity() {
     private lateinit var mediaMore: TextView
     private var section = "Inicio"
     private val paypalEmail = "2cctv4@gmail.com"
-    private val ink = Color.rgb(25, 32, 55)
-    private val muted = Color.rgb(112, 120, 137)
+    private var darkMode = false
+    private var gridColumns = 3
+    private var privateUnlocked = false
+    private val ink get() = if (darkMode) Color.WHITE else Color.rgb(25, 32, 55)
+    private val muted get() = if (darkMode) Color.rgb(165, 172, 190) else Color.rgb(112, 120, 137)
     private val accent = Color.rgb(91, 76, 230)
-    private val page = Color.rgb(246, 247, 251)
+    private val page get() = if (darkMode) Color.rgb(18, 20, 28) else Color.rgb(246, 247, 251)
+    private val cardColor get() = if (darkMode) Color.rgb(35, 38, 52) else Color.WHITE
     private val requestMedia = 41
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var mediaLoadToken = 0
@@ -100,6 +110,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         installCrashHandler()
+        darkMode = prefs().getBoolean("dark_mode", false)
+        gridColumns = prefs().getInt("grid_columns", 3)
         if (savedInstanceState != null) {
             section = savedInstanceState.getString("section", "Inicio")
             mediaVideo = savedInstanceState.getBoolean("mediaVideo", false)
@@ -116,9 +128,9 @@ class MainActivity : Activity() {
         }
         window.statusBarColor = page
         window.navigationBarColor = page
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        window.decorView.systemUiVisibility = if (darkMode) 0 else View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(page) }
-        val header = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(20), dp(22), dp(14)); setBackgroundColor(Color.WHITE) }
+        val header = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(20), dp(22), dp(14)); setBackgroundColor(cardColor) }
         val brand = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val mark = TextView(this).apply { text = "G"; textSize = 24f; setTextColor(Color.WHITE); gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD; background = rounded(accent, 16) }
         brand.addView(mark, LinearLayout.LayoutParams(dp(48), dp(48)))
@@ -140,7 +152,7 @@ class MainActivity : Activity() {
             textSize = 14f
             setSingleLine(true)
             setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = rounded(Color.WHITE, 14)
+            background = rounded(cardColor, 14)
         }
         mediaSearch.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -157,10 +169,10 @@ class MainActivity : Activity() {
         mediaContainer.addView(mediaSortBar, matchWrap().apply { bottomMargin = dp(8) })
         filterBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         mediaContainer.addView(filterBar, matchWrap().apply { bottomMargin = dp(8) })
-        selectionBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE; background = rounded(Color.WHITE, 16); setPadding(dp(10), dp(10), dp(10), dp(10)) }
+        selectionBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE; background = rounded(cardColor, 16); setPadding(dp(10), dp(10), dp(10), dp(10)) }
         selectionCount = label("0 seleccionados", 13f, ink, true)
         selectionBar.addView(selectionCount, LinearLayout.LayoutParams(0, -2, 1f))
-        listOf("Compartir" to { shareSelected() }, "Favorito" to { favoriteSelected() }, "Papelera" to { trashSelected() }, "X" to { exitSelection() }).forEach { pair ->
+        listOf("Compartir" to { shareSelected() }, "Favorito" to { favoriteSelected() }, "Privada" to { privateSelected() }, "Papelera" to { trashSelected() }, "X" to { exitSelection() }).forEach { pair ->
             val b = TextView(this).apply {
                 text = pair.first; textSize = 12f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
                 setTextColor(accent); setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -171,7 +183,7 @@ class MainActivity : Activity() {
         }
         mediaContainer.addView(selectionBar, matchWrap().apply { bottomMargin = dp(8) })
         mediaRecycler = RecyclerView(this).apply {
-            layoutManager = GridLayoutManager(this@MainActivity, 3)
+            layoutManager = GridLayoutManager(this@MainActivity, gridColumns)
             setHasFixedSize(true)
         }
         mediaAdapter = MediaAdapter()
@@ -204,6 +216,9 @@ class MainActivity : Activity() {
         root.addView(mediaContainer, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         render()
+        if (appLockEnabled()) {
+            authenticateWithBiometricOrPin("Galería Pro bloqueada", { }, null)
+        }
         if (!hasAnyMediaPermission()) requestMediaPermission()
     }
 
@@ -285,18 +300,151 @@ class MainActivity : Activity() {
     }
 
     private fun trashDaysLeft(deletedAt: Long): Int {
-        val left = trashDays - (System.currentTimeMillis() - deletedAt) / 86400000L
-        return if (left < 0) 0 else left.toInt()
+        return GalleryUtils.trashDaysLeft(deletedAt, System.currentTimeMillis(), trashDays)
     }
 
     private fun formatSize(bytes: Long): String {
-        return if (bytes < 1024) bytes.toString() + " B"
-        else if (bytes < 1024 * 1024) String.format(Locale.US, "%.1f KB", bytes / 1024.0)
-        else String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
+        return GalleryUtils.formatSize(bytes)
     }
 
     private fun formatDate(timestampSeconds: Long): String {
         return SimpleDateFormat("dd MMM yyyy HH:mm", Locale("es", "ES")).format(Date(timestampSeconds * 1000))
+    }
+
+    private fun pinHash(pin: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(pin.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun hasPin(): Boolean = prefs().getString("pin_hash", null) != null
+
+    private fun checkPin(pin: String): Boolean {
+        val saved = prefs().getString("pin_hash", null) ?: return false
+        return pinHash(pin) == saved
+    }
+
+    private fun savePin(pin: String) {
+        prefs().edit().putString("pin_hash", pinHash(pin)).apply()
+    }
+
+    private fun privateIds(): MutableSet<String> {
+        return prefs().getStringSet("private_ids", emptySet())?.toMutableSet() ?: mutableSetOf()
+    }
+
+    private fun isPrivate(id: Long): Boolean = privateIds().contains(id.toString())
+
+    private fun moveToPrivate(entries: List<MediaEntry>) {
+        val set = privateIds()
+        entries.forEach { set.add(it.id.toString()) }
+        prefs().edit().putStringSet("private_ids", set).apply()
+    }
+
+    private fun removeFromPrivate(entries: List<MediaEntry>) {
+        val set = privateIds()
+        entries.forEach { set.remove(it.id.toString()) }
+        prefs().edit().putStringSet("private_ids", set).apply()
+    }
+
+    private fun appLockEnabled(): Boolean = prefs().getBoolean("app_lock", false)
+
+    private fun recentDocs(): JSONArray {
+        return try { JSONArray(prefs().getString("recent_docs", "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
+    }
+
+    private fun saveRecentDoc(uri: Uri) {
+        try {
+            var name = uri.lastPathSegment ?: "Documento"
+            var mime = contentResolver.getType(uri) ?: ""
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) name = cursor.getString(idx) ?: name
+                }
+            }
+            val arr = recentDocs()
+            val kept = JSONArray()
+            for (i in 0 until arr.length()) {
+                try { if (arr.getJSONObject(i).getString("uri") != uri.toString()) kept.put(arr.getJSONObject(i)) } catch (_: Exception) { }
+            }
+            val obj = JSONObject()
+            obj.put("uri", uri.toString())
+            obj.put("name", name)
+            obj.put("mime", mime)
+            obj.put("date", System.currentTimeMillis())
+            kept.put(obj)
+            while (kept.length() > 20) kept.remove(0)
+            prefs().edit().putString("recent_docs", kept.toString()).apply()
+        } catch (_: Exception) { }
+    }
+
+    private fun showPinDialog(title: String, onOk: (String) -> Unit, onCancel: (() -> Unit)? = null) {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            filters = arrayOf(InputFilter.LengthFilter(4))
+            hint = "PIN de 4 dígitos"
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(input)
+            .setPositiveButton("Aceptar") { _, _ -> onOk(input.text.toString()) }
+            .setNegativeButton("Cancelar") { _, _ -> onCancel?.invoke() }
+            .show()
+    }
+
+    private fun authenticateWithBiometricOrPin(title: String, onSuccess: () -> Unit, onCancel: (() -> Unit)? = null) {
+        val manager = BiometricManager.from(this)
+        val canBio = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+        if (canBio == BiometricManager.BIOMETRIC_SUCCESS) {
+            val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    onSuccess()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (hasPin()) {
+                        showPinDialog(title, { pin ->
+                            if (checkPin(pin)) onSuccess()
+                            else Toast.makeText(this@MainActivity, "PIN incorrecto", Toast.LENGTH_SHORT).show()
+                        }, onCancel)
+                    } else {
+                        onCancel?.invoke()
+                    }
+                }
+            })
+            val info = BiometricPrompt.PromptInfo.Builder()
+                .setTitle(title)
+                .setSubtitle("Usa tu huella o el PIN del teléfono")
+                .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+                .build()
+            prompt.authenticate(info)
+        } else if (hasPin()) {
+            showPinDialog(title, { pin ->
+                if (checkPin(pin)) onSuccess()
+                else Toast.makeText(this, "PIN incorrecto", Toast.LENGTH_SHORT).show()
+            }, onCancel)
+        } else {
+            Toast.makeText(this, "Primero crea un PIN en Ajustes", Toast.LENGTH_LONG).show()
+            onCancel?.invoke()
+        }
+    }
+
+    private fun askCreatePin(onDone: () -> Unit) {
+        showPinDialog("Crea tu PIN de 4 dígitos", { pin1 ->
+            if (pin1.length != 4) {
+                Toast.makeText(this, "El PIN debe tener 4 dígitos", Toast.LENGTH_SHORT).show()
+            } else {
+                showPinDialog("Confirma tu PIN", { pin2 ->
+                    if (pin1 == pin2) {
+                        savePin(pin1)
+                        Toast.makeText(this, "PIN guardado", Toast.LENGTH_SHORT).show()
+                        onDone()
+                    } else {
+                        Toast.makeText(this, "Los PIN no coinciden", Toast.LENGTH_SHORT).show()
+                    }
+                })
+            }
+        })
     }
 
     private fun installCrashHandler() {
@@ -320,11 +468,30 @@ class MainActivity : Activity() {
             val b = TextView(this).apply {
                 text = item; textSize = 13f; typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
                 setTextColor(if (section == item) Color.WHITE else muted)
-                background = rounded(if (section == item) accent else Color.WHITE, 20)
+                background = rounded(if (section == item) accent else cardColor, 20)
                 setPadding(dp(14), dp(11), dp(14), dp(11)); minHeight = dp(42)
                 setOnClickListener { section = item; render() }
             }
             val p = LinearLayout.LayoutParams(-2, -2); p.marginEnd = dp(7); navBar.addView(b, p)
+        }
+        if (section == "Privada") {
+            if (!privateUnlocked) {
+                scrollView.visibility = View.VISIBLE
+                mediaContainer.visibility = View.GONE
+                content.removeAllViews()
+                sectionHeading("Carpeta privada", "Tus archivos privados no aparecen en la galería. Desbloquéala con tu huella o PIN.")
+                action("🔒", "Desbloquear carpeta privada", "Huella o PIN") {
+                    authenticateWithBiometricOrPin("Carpeta privada", {
+                        privateUnlocked = true
+                        render()
+                    }, null)
+                }
+                return
+            }
+            scrollView.visibility = View.GONE
+            mediaContainer.visibility = View.VISIBLE
+            showMedia(4)
+            return
         }
         if (section == "Fotos" || section == "Videos" || section == "Álbum" || section == "Favoritos") {
             scrollView.visibility = View.GONE
@@ -356,10 +523,54 @@ class MainActivity : Activity() {
                 action("♥", "Favoritos", "Tus fotos y videos marcados") { section = "Favoritos"; render() }
                 action("🗑", "Papelera", "Restaurar o eliminar para siempre") { section = "Papelera"; render() }
                 action("⧉", "Duplicados", "Encontrar copias y liberar espacio") { section = "Duplicados"; render() }
+                action("🔒", "Carpeta privada", "Tus archivos ocultos con PIN o huella") { section = "Privada"; render() }
+                action("⚙", "Ajustes", "Seguridad, modo oscuro y espacio") { section = "Ajustes"; render() }
                 val crash = File(filesDir, "crash-log.txt")
                 if (crash.exists()) {
                     note("La app se cerró de forma inesperada la última vez. Puedes compartir el reporte desde la sección Más.")
                 }
+            }
+            "Ajustes" -> {
+                sectionHeading("Ajustes", "Seguridad, apariencia y espacio.")
+                val lockLabel = if (appLockEnabled()) "Bloqueo de app: activado" else "Bloqueo de app: desactivado"
+                action("🔒", lockLabel, "Pedir huella o PIN al abrir la app") {
+                    if (appLockEnabled()) {
+                        prefs().edit().putBoolean("app_lock", false).apply()
+                        Toast.makeText(this, "Bloqueo de app desactivado", Toast.LENGTH_SHORT).show()
+                        render()
+                    } else if (hasPin()) {
+                        prefs().edit().putBoolean("app_lock", true).apply()
+                        Toast.makeText(this, "Bloqueo de app activado", Toast.LENGTH_SHORT).show()
+                        render()
+                    } else {
+                        askCreatePin {
+                            prefs().edit().putBoolean("app_lock", true).apply()
+                            Toast.makeText(this, "Bloqueo de app activado", Toast.LENGTH_SHORT).show()
+                            render()
+                        }
+                    }
+                }
+                action("🔑", if (hasPin()) "Cambiar PIN" else "Crear PIN", "PIN de 4 dígitos para la carpeta privada") { askCreatePin { render() } }
+                action("🌙", if (darkMode) "Modo oscuro: activado" else "Modo oscuro: desactivado", "Cambiar entre claro y oscuro") {
+                    darkMode = !darkMode
+                    prefs().edit().putBoolean("dark_mode", darkMode).apply()
+                    recreate()
+                }
+                action("▦", "Cuadrícula: " + gridColumns + " columnas", "Cambiar entre 3 y 4 columnas") {
+                    gridColumns = if (gridColumns == 3) 4 else 3
+                    prefs().edit().putInt("grid_columns", gridColumns).apply()
+                    mediaRecycler.layoutManager = GridLayoutManager(this, gridColumns)
+                    Toast.makeText(this, "Cuadrícula de " + gridColumns + " columnas", Toast.LENGTH_SHORT).show()
+                    render()
+                }
+                action("🧹", "Limpiar caché de miniaturas", "Borra las miniaturas guardadas para liberar espacio") {
+                    val thumbs = File(cacheDir, "thumbs")
+                    var deleted = 0L
+                    thumbs.listFiles()?.forEach { if (it.delete()) deleted++ }
+                    thumbMemCache.evictAll()
+                    Toast.makeText(this, "Caché limpiada: " + deleted + " miniaturas", Toast.LENGTH_SHORT).show()
+                }
+                infoCard("Galería Pro - versión " + BuildConfig.VERSION_NAME + " - Tus archivos nunca salen de tu teléfono. La app no requiere cuenta ni sube nada a servidores.")
             }
             "Álbumes" -> {
                 sectionHeading("Álbumes", "Tus fotos y videos por carpeta y por mes.")
@@ -375,6 +586,24 @@ class MainActivity : Activity() {
             }
             "Documentos" -> {
                 sectionHeading("Organizar documentos", "Accesos por tipo para localizar y abrir tus archivos. Los documentos permanecen en tu teléfono.")
+                val recents = recentDocs()
+                if (recents.length() > 0) {
+                    note("Recientes")
+                    for (i in recents.length() - 1 downTo 0) {
+                        try {
+                            val obj = recents.getJSONObject(i)
+                            val name = obj.getString("name")
+                            val uri = Uri.parse(obj.getString("uri"))
+                            val date = SimpleDateFormat("dd MMM yyyy HH:mm", Locale("es", "ES")).format(Date(obj.getLong("date")))
+                            action("📄", name, "Abierto: " + date) { openDocument(uri) }
+                        } catch (_: Exception) { }
+                    }
+                    action("🧹", "Limpiar recientes", "Borrar la lista de documentos recientes") {
+                        prefs().edit().putString("recent_docs", "[]").apply()
+                        render()
+                    }
+                    note("Buscar por tipo")
+                }
                 action("📕", "Documentos PDF", "Buscar archivos PDF") { pickDocuments(arrayOf("application/pdf")) }
                 action("📝", "Documentos Word", "DOC y DOCX") { pickDocuments(arrayOf("application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")) }
                 action("📊", "Hojas de cálculo", "XLS, XLSX y CSV") { pickDocuments(arrayOf("application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "text/csv")) }
@@ -395,6 +624,8 @@ class MainActivity : Activity() {
                 action("♥", "Favoritos", "Tus fotos y videos marcados") { section = "Favoritos"; render() }
                 action("🗑", "Papelera", "Restaurar o eliminar para siempre") { section = "Papelera"; render() }
                 action("⧉", "Duplicados", "Encontrar copias y liberar espacio") { section = "Duplicados"; render() }
+                action("🔒", "Carpeta privada", "Tus archivos ocultos con PIN o huella") { section = "Privada"; render() }
+                action("⚙", "Ajustes", "Seguridad, modo oscuro y espacio") { section = "Ajustes"; render() }
                 val crash = File(filesDir, "crash-log.txt")
                 if (crash.exists()) {
                     action("⚠", "Compartir reporte de fallo", "Enviar el registro del último cierre inesperado") {
@@ -501,9 +732,21 @@ class MainActivity : Activity() {
                         entries.clear()
                         entries.addAll(filtered.sortedByDescending { it.dateAdded })
                     }
+                    4 -> {
+                        queryMedia(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, false, entries)
+                        queryMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, entries)
+                        val priv = privateIds()
+                        val filtered = entries.filter { priv.contains(it.id.toString()) }
+                        entries.clear()
+                        entries.addAll(filtered.sortedByDescending { it.dateAdded })
+                    }
                 }
                 val trashed = trashIds()
                 entries.removeAll { trashed.contains(it.id) }
+                if (mode != 4) {
+                    val priv = privateIds()
+                    entries.removeAll { priv.contains(it.id) }
+                }
             } catch (_: SecurityException) {
                 permissionError = true
             } catch (_: Exception) {
@@ -511,7 +754,7 @@ class MainActivity : Activity() {
             }
             mainHandler.post {
                 mediaLoading = false
-                if (token != mediaLoadToken || (section != "Fotos" && section != "Videos" && section != "Álbum" && section != "Favoritos")) return@post
+                if (token != mediaLoadToken || (section != "Fotos" && section != "Videos" && section != "Álbum" && section != "Favoritos" && section != "Privada")) return@post
                 if (permissionError) {
                     mediaCount.text = "Permiso requerido. Autoriza el acceso a tus fotografías o videos."
                     return@post
@@ -555,7 +798,7 @@ class MainActivity : Activity() {
                 textSize = 11f
                 gravity = Gravity.CENTER
                 setTextColor(muted)
-                background = rounded(Color.WHITE, 16)
+                background = rounded(cardColor, 16)
                 setPadding(dp(9), dp(9), dp(9), dp(9))
                 isClickable = true
                 isFocusable = true
@@ -637,6 +880,19 @@ class MainActivity : Activity() {
         applyFilterAndSort()
     }
 
+    private fun privateSelected() {
+        val entries = selectedEntries()
+        if (entries.isEmpty()) return
+        if (!hasPin()) {
+            askCreatePin { privateSelected() }
+            return
+        }
+        moveToPrivate(entries)
+        Toast.makeText(this, entries.size.toString() + " archivos movidos a la carpeta privada", Toast.LENGTH_SHORT).show()
+        exitSelection()
+        applyFilterAndSort()
+    }
+
     private fun buildSortBar() {
         mediaSortBar.removeAllViews()
         val sortLabels = listOf("Más recientes", "Más antiguos", "Nombre")
@@ -646,7 +902,7 @@ class MainActivity : Activity() {
                 textSize = 11f
                 gravity = Gravity.CENTER
                 setTextColor(if (index == sortMode) Color.WHITE else muted)
-                background = rounded(if (index == sortMode) accent else Color.WHITE, 16)
+                background = rounded(if (index == sortMode) accent else cardColor, 16)
                 setPadding(dp(9), dp(9), dp(9), dp(9))
                 setOnClickListener {
                     sortMode = index
@@ -695,6 +951,7 @@ class MainActivity : Activity() {
                 when (mediaMode) {
                     1 -> "Aún no hay videos para mostrar."
                     3 -> "Aún no tienes favoritos. Mantén pulsada una foto o video para marcarlo."
+                    4 -> "La carpeta privada está vacía. Mantén pulsada una foto o video para moverla aquí."
                     else -> "Aún no hay fotografías para mostrar."
                 }
             } else {
@@ -822,7 +1079,15 @@ class MainActivity : Activity() {
             try {
                 val dir = File(cacheDir, "thumbs").apply { mkdirs() }
                 val file = File(dir, entry.id.toString() + ".jpg")
-                val bitmap: Bitmap? = if (file.exists()) {
+                val bitmap: Bitmap? = if (isPrivate(entry.id)) {
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        contentResolver.loadThumbnail(entry.uri, android.util.Size(232, 232), null)
+                    } else if (entry.isVideo) {
+                        MediaStore.Video.Thumbnails.getThumbnail(contentResolver, entry.id, MediaStore.Video.Thumbnails.MINI_KIND, null)
+                    } else {
+                        MediaStore.Images.Thumbnails.getThumbnail(contentResolver, entry.id, MediaStore.Images.Thumbnails.MINI_KIND, null)
+                    }
+                } else if (file.exists()) {
                     BitmapFactory.decodeFile(file.absolutePath)
                 } else {
                     val loaded = if (Build.VERSION.SDK_INT >= 29) {
@@ -832,7 +1097,7 @@ class MainActivity : Activity() {
                     } else {
                         MediaStore.Images.Thumbnails.getThumbnail(contentResolver, entry.id, MediaStore.Images.Thumbnails.MINI_KIND, null)
                     }
-                    if (loaded != null) {
+                    if (loaded != null && !isPrivate(entry.id)) {
                         try {
                             FileOutputStream(file).use { out -> loaded.compress(Bitmap.CompressFormat.JPEG, 85, out) }
                         } catch (_: Exception) {
@@ -979,6 +1244,8 @@ class MainActivity : Activity() {
                 queryMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, entries)
                 val trashed = trashIds()
                 entries.removeAll { trashed.contains(it.id) }
+                val priv = privateIds()
+                entries.removeAll { priv.contains(it.id) }
             } catch (_: Exception) {
             }
             val byBucket = LinkedHashMap<String, MutableList<MediaEntry>>()
@@ -1105,6 +1372,8 @@ class MainActivity : Activity() {
                 queryMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, entries)
                 val trashed = trashIds()
                 entries.removeAll { trashed.contains(it.id) }
+                val priv = privateIds()
+                entries.removeAll { priv.contains(it.id) }
             } catch (_: Exception) {
             }
             val groups = entries.filter { it.size > 0 }
@@ -1135,6 +1404,19 @@ class MainActivity : Activity() {
                 note("En total se pueden liberar " + formatSize(totalFreed) + " moviendo las copias a la papelera.")
             }
         }.start()
+    }
+
+    private fun openDocument(uri: Uri) {
+        try {
+            val mime = contentResolver.getType(uri) ?: "*/*"
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+            saveRecentDoc(uri)
+        } catch (_: Exception) {
+            Toast.makeText(this, "No hay una aplicación compatible para abrir este documento.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun pickDocuments(mimeTypes: Array<String>?) {
@@ -1178,15 +1460,7 @@ class MainActivity : Activity() {
             val flags = data.flags and (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             if (flags != 0) contentResolver.takePersistableUriPermission(uri, flags and Intent.FLAG_GRANT_READ_URI_PERMISSION)
         } catch (_: Exception) { }
-        try {
-            val mime = contentResolver.getType(uri) ?: "*/*"
-            startActivity(Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mime)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            })
-        } catch (_: Exception) {
-            Toast.makeText(this, "No hay una aplicación compatible para abrir este documento.", Toast.LENGTH_LONG).show()
-        }
+        openDocument(uri)
     }
 
     private fun showMediaOptions(entry: MediaEntry) {
@@ -1194,7 +1468,7 @@ class MainActivity : Activity() {
         val favLabel = if (isFavorite(entry.id)) "Quitar de favoritos" else "Marcar como favorito"
         AlertDialog.Builder(this)
             .setTitle(entry.name.ifBlank { if (video) "Video" else "Fotografía" })
-            .setItems(arrayOf("Abrir", "Compartir", "Mover a la papelera", favLabel, "Detalles")) { _, which ->
+            .setItems(arrayOf("Abrir", "Compartir", "Mover a la papelera", favLabel, if (isPrivate(entry.id)) "Sacar de la carpeta privada" else "Mover a la carpeta privada", "Detalles")) { _, which ->
                 when (which) {
                     0 -> openMedia(entry)
                     1 -> shareMedia(entry.uri, video)
@@ -1207,7 +1481,24 @@ class MainActivity : Activity() {
                         toggleFavorite(entry.id)
                         Toast.makeText(this, if (isFavorite(entry.id)) "Marcado como favorito" else "Quitado de favoritos", Toast.LENGTH_SHORT).show()
                     }
-                    4 -> showDetails(entry)
+                    4 -> {
+                        if (isPrivate(entry.id)) {
+                            removeFromPrivate(listOf(entry))
+                            Toast.makeText(this, "Sacado de la carpeta privada", Toast.LENGTH_SHORT).show()
+                            applyFilterAndSort()
+                        } else if (!hasPin()) {
+                            askCreatePin {
+                                moveToPrivate(listOf(entry))
+                                Toast.makeText(this, "Movido a la carpeta privada", Toast.LENGTH_SHORT).show()
+                                applyFilterAndSort()
+                            }
+                        } else {
+                            moveToPrivate(listOf(entry))
+                            Toast.makeText(this, "Movido a la carpeta privada", Toast.LENGTH_SHORT).show()
+                            applyFilterAndSort()
+                        }
+                    }
+                    5 -> showDetails(entry)
                 }
             }
             .show()
@@ -1322,7 +1613,7 @@ class MainActivity : Activity() {
     }
 
     private fun action(icon: String, title: String, subtitle: String, onClick: () -> Unit) {
-        val card = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; background = rounded(Color.WHITE, 18); setPadding(dp(14), dp(14), dp(14), dp(14)); isClickable = true; isFocusable = true; setOnClickListener { onClick() } }
+        val card = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; background = rounded(cardColor, 18); setPadding(dp(14), dp(14), dp(14), dp(14)); isClickable = true; isFocusable = true; setOnClickListener { onClick() } }
         card.addView(label(icon, 22f, accent, true).apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(dp(42), dp(42)))
         val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, dp(5), 0) }
         texts.addView(label(title, 15f, ink, true))
@@ -1332,7 +1623,7 @@ class MainActivity : Activity() {
     }
 
     private fun infoCard(text: String) {
-        content.addView(label(text, 14f, muted, false).apply { background = rounded(Color.WHITE, 16); setPadding(dp(16), dp(16), dp(16), dp(16)) }, matchWrap())
+        content.addView(label(text, 14f, muted, false).apply { background = rounded(cardColor, 16); setPadding(dp(16), dp(16), dp(16), dp(16)) }, matchWrap())
     }
 
     private fun note(text: String) { content.addView(label(text, 12f, muted, false).apply { setPadding(0, dp(14), 0, 0) }) }
