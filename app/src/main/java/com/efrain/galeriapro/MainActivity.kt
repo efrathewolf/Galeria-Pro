@@ -734,7 +734,7 @@ class MainActivity : Activity() {
         inner class Holder(view: View) : RecyclerView.ViewHolder(view) {
             val thumb: ImageView = ((view as android.widget.FrameLayout).getChildAt(0) as LinearLayout).getChildAt(0) as ImageView
             val name: TextView = ((view as android.widget.FrameLayout).getChildAt(0) as LinearLayout).getChildAt(1) as TextView
-            val check: TextView = view.getChildAt(1) as TextView
+            val check: TextView = (view as android.widget.FrameLayout).getChildAt(1) as TextView
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): Holder {
