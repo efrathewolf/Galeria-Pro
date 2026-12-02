@@ -42,6 +42,9 @@ import android.text.InputType
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ProcessLifecycleOwner
 import java.security.MessageDigest
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -111,6 +114,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         installCrashHandler()
+        registerAppLockObserver()
         darkMode = prefs().getBoolean("dark_mode", false)
         gridColumns = prefs().getInt("grid_columns", 3)
         if (savedInstanceState != null) {
@@ -217,10 +221,71 @@ class MainActivity : AppCompatActivity() {
         root.addView(mediaContainer, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         render()
-        if (appLockEnabled()) {
-            authenticateWithBiometricOrPin("Galería Pro bloqueada", { }, null)
-        }
+        promptAppLockIfNeeded()
         if (!hasAnyMediaPermission()) requestMediaPermission()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        promptAppLockIfNeeded()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // Si el usuario salió con el diálogo de bloqueo abierto, permitir
+        // que al volver se vuelva a pedir la clave (el sistema cancela el
+        // diálogo al pasar a segundo plano).
+        AppLockSession.lockPromptActive = false
+    }
+
+    override fun onBackPressed() {
+        if (selectionMode) {
+            exitSelection()
+            return
+        }
+        if (section != "Inicio") {
+            section = "Inicio"
+            render()
+            return
+        }
+        super.onBackPressed()
+    }
+
+    /**
+     * Registra una sola vez por proceso el observador que detecta cuando la
+     * app pasa a segundo plano de verdad. ProcessLifecycleOwner espera 700 ms
+     * antes de avisar ON_STOP, así que un recreate (modo oscuro, giro) o el
+     * paso entre pantallas no cuenta como segundo plano.
+     */
+    private fun registerAppLockObserver() {
+        if (AppLockSession.observerRegistered) return
+        AppLockSession.observerRegistered = true
+        ProcessLifecycleOwner.get().lifecycle.addObserver(LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> AppLockSession.markBackground()
+                Lifecycle.Event.ON_START -> AppLockSession.markForeground()
+                else -> {}
+            }
+        })
+    }
+
+    /**
+     * Pide huella o PIN solo si el bloqueo está activado y la sesión no sigue
+     * válida (app recién abierta o más de 5 minutos en segundo plano).
+     * Navegar entre pantallas internas, girar el teléfono o cambiar el modo
+     * oscuro no vuelve a pedir la clave.
+     */
+    private fun promptAppLockIfNeeded() {
+        if (!appLockEnabled()) return
+        if (AppLockSession.isValid()) return
+        if (AppLockSession.lockPromptActive) return
+        AppLockSession.lockPromptActive = true
+        authenticateWithBiometricOrPin("Galería Pro bloqueada", {
+            AppLockSession.lockPromptActive = false
+            AppLockSession.markUnlocked()
+        }, {
+            AppLockSession.lockPromptActive = false
+        })
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
