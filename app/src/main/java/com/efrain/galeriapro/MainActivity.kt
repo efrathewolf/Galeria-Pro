@@ -46,6 +46,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ProcessLifecycleOwner
 import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
@@ -72,7 +75,6 @@ class MainActivity : AppCompatActivity() {
     private val paypalEmail = "2cctv4@gmail.com"
     private var darkMode = false
     private var gridColumns = 3
-    private var privateUnlocked = false
     private val ink get() = if (darkMode) Color.WHITE else Color.rgb(25, 32, 55)
     private val muted get() = if (darkMode) Color.rgb(165, 172, 190) else Color.rgb(112, 120, 137)
     private val accent = Color.rgb(91, 76, 230)
@@ -285,6 +287,8 @@ class MainActivity : AppCompatActivity() {
             AppLockSession.markUnlocked()
         }, {
             AppLockSession.lockPromptActive = false
+            // Sin desbloquear no se entra: cancelar el candado cierra la app.
+            finish()
         })
     }
 
@@ -339,6 +343,7 @@ class MainActivity : AppCompatActivity() {
         val arr = trashArray()
         val now = System.currentTimeMillis()
         for (e in entries) {
+            borrarMiniatura(e.id)
             var exists = false
             for (i in 0 until arr.length()) {
                 try { if (arr.getJSONObject(i).getLong("id") == e.id) exists = true } catch (_: Exception) { }
@@ -377,20 +382,94 @@ class MainActivity : AppCompatActivity() {
         return SimpleDateFormat("dd MMM yyyy HH:mm", Locale("es", "ES")).format(Date(timestampSeconds * 1000))
     }
 
-    private fun pinHash(pin: String): String {
-        val bytes = MessageDigest.getInstance("SHA-256").digest(pin.toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }
+    // --- PIN endurecido ---
+    // Antes el PIN se guardaba como SHA-256 directo, de 4 dígitos y sin
+    // límite de intentos: con las preferencias fuera del teléfono se rompía
+    // por fuerza bruta en segundos (solo 10.000 combinaciones). Ahora se
+    // guarda PBKDF2-HMAC-SHA256 con sal aleatoria y 100.000 iteraciones, y
+    // tras 5 intentos fallidos el PIN se bloquea 60 segundos.
+    private val ITERACIONES_PIN = 100_000
+    private val MAX_INTENTOS_PIN = 5
+    private val BLOQUEO_PIN_MS = 60_000L
+
+    private fun ByteArray.aHex(): String = joinToString("") { "%02x".format(it) }
+
+    private fun String.hexABytes(): ByteArray? {
+        if (length % 2 != 0) return null
+        return try {
+            ByteArray(length / 2) { i ->
+                ((Character.digit(this[i * 2], 16) shl 4) + Character.digit(this[i * 2 + 1], 16)).toByte()
+            }
+        } catch (_: Exception) { null }
     }
 
-    private fun hasPin(): Boolean = prefs().getString("pin_hash", null) != null
+    private fun hashPinConSal(pin: String, sal: ByteArray): ByteArray {
+        val spec = PBEKeySpec(pin.toCharArray(), sal, ITERACIONES_PIN, 256)
+        return try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+        }
+    }
 
+    /** Hash viejo (SHA-256 sin sal). Solo se usa para migrar PIN existentes. */
+    private fun pinHash(pin: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(pin.toByteArray(Charsets.UTF_8))
+        return bytes.aHex()
+    }
+
+    private fun hasPin(): Boolean =
+        prefs().getString("pin_hash_v2", null) != null || prefs().getString("pin_hash", null) != null
+
+    /** Comprueba el PIN; registra el intento fallido y respeta el bloqueo temporal. */
     private fun checkPin(pin: String): Boolean {
-        val saved = prefs().getString("pin_hash", null) ?: return false
-        return pinHash(pin) == saved
+        if (pinBloqueado()) return false
+        val ok = verificarPin(pin)
+        if (ok) limpiarPinFallidos() else registrarPinFallido()
+        return ok
+    }
+
+    private fun verificarPin(pin: String): Boolean {
+        val hashNuevo = prefs().getString("pin_hash_v2", null)
+        val salHex = prefs().getString("pin_salt", null)
+        if (hashNuevo != null && salHex != null) {
+            val sal = salHex.hexABytes() ?: return false
+            return hashPinConSal(pin, sal).aHex() == hashNuevo
+        }
+        // Migración: PIN viejo guardado como SHA-256 sin sal. Si coincide,
+        // se re-guarda en el formato nuevo con sal y se borra el viejo.
+        val hashViejo = prefs().getString("pin_hash", null) ?: return false
+        if (pinHash(pin) != hashViejo) return false
+        savePin(pin)
+        return true
     }
 
     private fun savePin(pin: String) {
-        prefs().edit().putString("pin_hash", pinHash(pin)).apply()
+        val sal = ByteArray(16).also { SecureRandom().nextBytes(it) }
+        prefs().edit()
+            .putString("pin_salt", sal.aHex())
+            .putString("pin_hash_v2", hashPinConSal(pin, sal).aHex())
+            .remove("pin_hash")
+            .apply()
+    }
+
+    /** Milisegundos (epoch) hasta los que el PIN está bloqueado, 0 si no lo está. */
+    private fun pinBloqueadoHastaMs(): Long = prefs().getLong("pin_locked_until", 0L)
+
+    private fun pinBloqueado(): Boolean = System.currentTimeMillis() < pinBloqueadoHastaMs()
+
+    private fun registrarPinFallido() {
+        val intentos = prefs().getInt("pin_fail_count", 0) + 1
+        val editor = prefs().edit().putInt("pin_fail_count", intentos)
+        if (intentos >= MAX_INTENTOS_PIN) {
+            editor.putLong("pin_locked_until", System.currentTimeMillis() + BLOQUEO_PIN_MS)
+            editor.putInt("pin_fail_count", 0)
+        }
+        editor.apply()
+    }
+
+    private fun limpiarPinFallidos() {
+        prefs().edit().remove("pin_fail_count").remove("pin_locked_until").apply()
     }
 
     private fun privateIds(): MutableSet<String> {
@@ -401,8 +480,25 @@ class MainActivity : AppCompatActivity() {
 
     private fun moveToPrivate(entries: List<MediaEntry>) {
         val set = privateIds()
-        entries.forEach { set.add(it.id.toString()) }
+        entries.forEach {
+            set.add(it.id.toString())
+            borrarMiniatura(it.id)
+        }
         prefs().edit().putStringSet("private_ids", set).apply()
+    }
+
+    /**
+     * Borra la miniatura guardada en disco y en memoria de un archivo que
+     * pasa a privada o a papelera. Si no, la miniatura queda huérfana en
+     * cacheDir/thumbs/ y la foto seguiría viéndose en pequeño aunque el
+     * archivo ya no esté en la galería.
+     */
+    private fun borrarMiniatura(id: Long) {
+        thumbMemCache.remove(id)
+        try {
+            File(File(cacheDir, "thumbs"), id.toString() + ".jpg").delete()
+        } catch (_: Exception) {
+        }
     }
 
     private fun removeFromPrivate(entries: List<MediaEntry>) {
@@ -459,6 +555,24 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun authenticateWithBiometricOrPin(title: String, onSuccess: () -> Unit, onCancel: (() -> Unit)? = null) {
+        // Pide el PIN de la app. Un PIN incorrecto vuelve a pedirlo (sin el
+        // código correcto no se entra); si está bloqueado por demasiados
+        // intentos fallidos, avisa y cancela sin volver a preguntar.
+        fun pedirPin() {
+            if (pinBloqueado()) {
+                val segundos = ((pinBloqueadoHastaMs() - System.currentTimeMillis()) / 1000 + 1).coerceAtLeast(1)
+                Toast.makeText(this, "Demasiados intentos. Espera $segundos segundos.", Toast.LENGTH_LONG).show()
+                onCancel?.invoke()
+                return
+            }
+            showPinDialog(title, { pin ->
+                if (checkPin(pin)) onSuccess()
+                else {
+                    Toast.makeText(this@MainActivity, "PIN incorrecto", Toast.LENGTH_SHORT).show()
+                    pedirPin()
+                }
+            }, onCancel)
+        }
         val manager = BiometricManager.from(this)
         val canBio = manager.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
         if (canBio == BiometricManager.BIOMETRIC_SUCCESS) {
@@ -468,11 +582,14 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    // El sistema canceló el diálogo (la app pasó a segundo
+                    // plano o se destruyó): no se muestra otro diálogo encima.
+                    if (errorCode == BiometricPrompt.ERROR_CANCELED) {
+                        onCancel?.invoke()
+                        return
+                    }
                     if (hasPin()) {
-                        showPinDialog(title, { pin ->
-                            if (checkPin(pin)) onSuccess()
-                            else Toast.makeText(this@MainActivity, "PIN incorrecto", Toast.LENGTH_SHORT).show()
-                        }, onCancel)
+                        pedirPin()
                     } else {
                         onCancel?.invoke()
                     }
@@ -485,10 +602,7 @@ class MainActivity : AppCompatActivity() {
                 .build()
             prompt.authenticate(info)
         } else if (hasPin()) {
-            showPinDialog(title, { pin ->
-                if (checkPin(pin)) onSuccess()
-                else Toast.makeText(this, "PIN incorrecto", Toast.LENGTH_SHORT).show()
-            }, onCancel)
+            pedirPin()
         } else {
             Toast.makeText(this, "Primero crea un PIN en Ajustes", Toast.LENGTH_LONG).show()
             onCancel?.invoke()
@@ -528,6 +642,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Borra el reporte de fallo de los dos lugares donde se guarda. */
+    private fun borrarReporteFallo() {
+        try { File(filesDir, "crash-log.txt").delete() } catch (_: Exception) { }
+        try { getExternalFilesDir(null)?.let { File(it, "crash-log.txt").delete() } } catch (_: Exception) { }
+    }
+
     private fun render() {
         navBar.removeAllViews()
         listOf("Inicio", "Fotos", "Videos", "Documentos", "Más").forEach { item ->
@@ -541,14 +661,14 @@ class MainActivity : AppCompatActivity() {
             val p = LinearLayout.LayoutParams(-2, -2); p.marginEnd = dp(7); navBar.addView(b, p)
         }
         if (section == "Privada") {
-            if (!privateUnlocked) {
+            if (!AppLockSession.privateUnlocked) {
                 scrollView.visibility = View.VISIBLE
                 mediaContainer.visibility = View.GONE
                 content.removeAllViews()
                 sectionHeading("Carpeta privada", "Tus archivos privados no aparecen en la galería. Desbloquéala con tu huella o PIN.")
                 action("🔒", "Desbloquear carpeta privada", "Huella o PIN") {
                     authenticateWithBiometricOrPin("Carpeta privada", {
-                        privateUnlocked = true
+                        AppLockSession.privateUnlocked = true
                         render()
                     }, null)
                 }
@@ -601,9 +721,13 @@ class MainActivity : AppCompatActivity() {
                 val lockLabel = if (appLockEnabled()) "Bloqueo de app: activado" else "Bloqueo de app: desactivado"
                 action("🔒", lockLabel, "Pedir huella o PIN al abrir la app") {
                     if (appLockEnabled()) {
-                        prefs().edit().putBoolean("app_lock", false).apply()
-                        Toast.makeText(this, "Bloqueo de app desactivado", Toast.LENGTH_SHORT).show()
-                        render()
+                        // Quitar el bloqueo exige autenticarse primero: si no,
+                        // cualquiera con el teléfono desbloqueado lo quita.
+                        authenticateWithBiometricOrPin("Confirma para quitar el bloqueo", {
+                            prefs().edit().putBoolean("app_lock", false).apply()
+                            Toast.makeText(this, "Bloqueo de app desactivado", Toast.LENGTH_SHORT).show()
+                            render()
+                        }, null)
                     } else if (hasPin()) {
                         prefs().edit().putBoolean("app_lock", true).apply()
                         Toast.makeText(this, "Bloqueo de app activado", Toast.LENGTH_SHORT).show()
@@ -616,7 +740,15 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
-                action("🔑", if (hasPin()) "Cambiar PIN" else "Crear PIN", "PIN de 4 dígitos para la carpeta privada") { askCreatePin { render() } }
+                action("🔑", if (hasPin()) "Cambiar PIN" else "Crear PIN", "PIN de 4 dígitos para la carpeta privada") {
+                    if (hasPin()) {
+                        // Cambiar el PIN exige el PIN actual (o la huella):
+                        // si no, cualquiera puede cambiarlo y dejar fuera al dueño.
+                        authenticateWithBiometricOrPin("Confirma tu PIN actual", { askCreatePin { render() } }, null)
+                    } else {
+                        askCreatePin { render() }
+                    }
+                }
                 action("🌙", if (darkMode) "Modo oscuro: activado" else "Modo oscuro: desactivado", "Cambiar entre claro y oscuro") {
                     darkMode = !darkMode
                     prefs().edit().putBoolean("dark_mode", darkMode).apply()
@@ -701,6 +833,10 @@ class MainActivity : AppCompatActivity() {
                             putExtra(Intent.EXTRA_TEXT, crash.readText())
                         }
                         startActivity(Intent.createChooser(send, "Compartir reporte de fallo"))
+                        // El texto ya va en el intent, así que el archivo se
+                        // puede borrar: si no, el aviso queda para siempre.
+                        borrarReporteFallo()
+                        render()
                     }
                 }
                 note("La donación es voluntaria y no desbloquea ni limita funciones.")

@@ -23,6 +23,14 @@ object AppLockSession {
     /** True mientras se está mostrando el diálogo de huella/PIN del bloqueo de app. */
     var lockPromptActive: Boolean = false
 
+    /**
+     * True mientras la carpeta privada está desbloqueada. Vive aquí (solo en
+     * memoria, como la sesión) para que sobrevivir a un giro de teléfono no
+     * la re-bloquee, pero pasar a segundo plano sí la cierre: al volver, la
+     * carpeta vuelve a pedir huella o PIN.
+     */
+    var privateUnlocked: Boolean = false
+
     /** True si el observador de ProcessLifecycleOwner ya se registró en este proceso. */
     var observerRegistered: Boolean = false
 
@@ -43,6 +51,8 @@ object AppLockSession {
         if (unlocked && backgroundSinceMs == 0L) {
             backgroundSinceMs = SystemClock.elapsedRealtime()
         }
+        // La carpeta privada se vuelve a bloquear al salir de la app.
+        privateUnlocked = false
     }
 
     /** La app volvió a primer plano: si la gracia expiró, la sesión ya no vale. */
@@ -50,6 +60,7 @@ object AppLockSession {
         if (!isValid()) {
             unlocked = false
             backgroundSinceMs = 0L
+            privateUnlocked = false
         }
     }
 }
