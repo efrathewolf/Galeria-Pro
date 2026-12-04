@@ -7,7 +7,10 @@ Aplicación Android para explorar y abrir archivos locales desde el teléfono.
 - Selector de archivos nativo de Android (Storage Access Framework).
 - Apertura con aplicaciones compatibles instaladas: PDF, Word, Excel, PowerPoint, TXT, CSV, imágenes y videos.
 - Sección «Apoyar al desarrollador» con el correo PayPal indicado por el desarrollador.
-- No sube los archivos personales a servidores ni requiere cuenta.
+- Por defecto no sube los archivos personales a servidores ni requiere cuenta.
+
+## Mi nube (opcional, apagado por defecto)
+En Ajustes > «Conectar a mi nube» se puede conectar la app a una nube privada propia (servidor + clave que el usuario escribe; la clave queda cifrada solo en ese teléfono). Sin activarlo y sin clave, la app nunca contacta ningún servidor. Conectada, la sección «Mi nube» muestra y descarga los archivos de la nube, y las fotos y videos nuevos del teléfono se suben solos (solo por Wi-Fi por defecto). La API del servidor (`api.php`) no vive en este repo: solo existe en el servidor del usuario.
 
 ## Donaciones
 Desarrollador: **Efrain Vazquez**  

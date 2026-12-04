@@ -72,6 +72,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var mediaCount: TextView
     private lateinit var mediaMore: TextView
     private var section = "Inicio"
+    private var nubePath = ""
+    private var nubeLoading = false
+    private var nubeLoadedPath: String? = null
+    private var nubeEntries: List<NubeApi.RemoteEntry> = emptyList()
+    private var nubeError: String? = null
     private val paypalEmail = "2cctv4@gmail.com"
     private var darkMode = false
     private var gridColumns = 3
@@ -131,6 +136,7 @@ class MainActivity : AppCompatActivity() {
             visibleCount = savedInstanceState.getInt("visibleCount", PAGE_SIZE)
             searchText = savedInstanceState.getString("searchText", "")
             sortMode = savedInstanceState.getInt("sortMode", 0)
+            nubePath = savedInstanceState.getString("nubePath", "")
             pendingRecyclerState = savedInstanceState.getParcelable("recyclerState")
         }
         window.statusBarColor = page
@@ -230,6 +236,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         promptAppLockIfNeeded()
+        maybeAutoSync()
     }
 
     override fun onPause() {
@@ -243,6 +250,11 @@ class MainActivity : AppCompatActivity() {
     override fun onBackPressed() {
         if (selectionMode) {
             exitSelection()
+            return
+        }
+        if (section == "Nube" && nubePath.isNotEmpty()) {
+            nubePath = parentPath(nubePath)
+            loadNube(nubePath)
             return
         }
         if (section != "Inicio") {
@@ -285,6 +297,7 @@ class MainActivity : AppCompatActivity() {
         authenticateWithBiometricOrPin("Galería Pro bloqueada", {
             AppLockSession.lockPromptActive = false
             AppLockSession.markUnlocked()
+            maybeAutoSync()
         }, {
             AppLockSession.lockPromptActive = false
             // Sin desbloquear no se entra: cancelar el candado cierra la app.
@@ -305,6 +318,7 @@ class MainActivity : AppCompatActivity() {
         outState.putInt("visibleCount", visibleCount)
         outState.putString("searchText", searchText)
         outState.putInt("sortMode", sortMode)
+        outState.putString("nubePath", nubePath)
         mediaRecycler.layoutManager?.onSaveInstanceState()?.let { outState.putParcelable("recyclerState", it) }
     }
 
@@ -711,6 +725,7 @@ class MainActivity : AppCompatActivity() {
                 action("⧉", "Duplicados", "Encontrar copias y liberar espacio") { section = "Duplicados"; render() }
                 action("🔒", "Carpeta privada", "Tus archivos ocultos con PIN o huella") { section = "Privada"; render() }
                 action("⚙", "Ajustes", "Seguridad, modo oscuro y espacio") { section = "Ajustes"; render() }
+                action("☁", "Mi nube", "Tus fotos y videos en tu nube privada") { section = "Nube"; render() }
                 val crash = File(filesDir, "crash-log.txt")
                 if (crash.exists()) {
                     note("La app se cerró de forma inesperada la última vez. Puedes compartir el reporte desde la sección Más.")
@@ -768,8 +783,42 @@ class MainActivity : AppCompatActivity() {
                     thumbMemCache.evictAll()
                     Toast.makeText(this, "Caché limpiada: " + deleted + " miniaturas", Toast.LENGTH_SHORT).show()
                 }
+                note("Mi nube (opcional)")
+                action("☁", if (CloudSettings.isEnabled(this)) "Conectar a mi nube: activado" else "Conectar a mi nube: desactivado", "Ver y subir tus fotos a tu nube privada") {
+                    if (CloudSettings.isEnabled(this)) {
+                        CloudSettings.setEnabled(this, false)
+                        Toast.makeText(this, "Nube desactivada: la app ya no contacta ningún servidor", Toast.LENGTH_SHORT).show()
+                        render()
+                    } else {
+                        val url = CloudSettings.serverUrl(this)
+                        val key = CloudSettings.secretKey(this)
+                        if (url.isBlank() || key.isBlank()) {
+                            askCloudServer { askCloudKey { enableCloudAfterConfig() } }
+                        } else {
+                            CloudSettings.setEnabled(this, true)
+                            Toast.makeText(this, "Nube activada", Toast.LENGTH_SHORT).show()
+                            render()
+                        }
+                    }
+                }
+                action("🌐", "Servidor de mi nube", if (CloudSettings.serverUrl(this).isBlank()) "Sin configurar" else CloudSettings.serverUrl(this)) {
+                    askCloudServer { render() }
+                }
+                action("🔑", "Clave de mi nube", if (CloudSettings.secretKey(this).isBlank()) "Sin configurar" else "Configurada (guardada solo en este teléfono)") {
+                    askCloudKey { render() }
+                }
+                action("📶", if (CloudSettings.wifiOnly(this)) "Sincronizar solo por Wi-Fi: activado" else "Sincronizar solo por Wi-Fi: desactivado", "La subida automática usa Wi-Fi para no gastar datos") {
+                    CloudSettings.setWifiOnly(this, !CloudSettings.wifiOnly(this))
+                    render()
+                }
+                action("✓", "Probar conexión", "Comprobar que el servidor y la clave funcionan") {
+                    testCloudConnection()
+                }
                 val appVersion = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "1.0" } catch (_: Exception) { "1.0" }
-                infoCard("Galería Pro - versión " + appVersion + " - Tus archivos nunca salen de tu teléfono. La app no requiere cuenta ni sube nada a servidores.")
+                infoCard("Galería Pro - versión " + appVersion + " - Por defecto tus archivos nunca salen de tu teléfono y la app no requiere cuenta. Solo si activas 'Conectar a mi nube' en Ajustes, la app sube tus fotos nuevas a tu nube privada.")
+            }
+            "Nube" -> {
+                showNube()
             }
             "Álbumes" -> {
                 sectionHeading("Álbumes", "Tus fotos y videos por carpeta y por mes.")
@@ -825,6 +874,7 @@ class MainActivity : AppCompatActivity() {
                 action("⧉", "Duplicados", "Encontrar copias y liberar espacio") { section = "Duplicados"; render() }
                 action("🔒", "Carpeta privada", "Tus archivos ocultos con PIN o huella") { section = "Privada"; render() }
                 action("⚙", "Ajustes", "Seguridad, modo oscuro y espacio") { section = "Ajustes"; render() }
+                action("☁", "Mi nube", "Tus fotos y videos en tu nube privada") { section = "Nube"; render() }
                 val crash = File(filesDir, "crash-log.txt")
                 if (crash.exists()) {
                     action("⚠", "Compartir reporte de fallo", "Enviar el registro del último cierre inesperado") {
@@ -1834,6 +1884,267 @@ class MainActivity : AppCompatActivity() {
     private fun label(text: String, size: Float, color: Int, bold: Boolean) = TextView(this).apply {
         this.text = text; textSize = size; setTextColor(color); typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         includeFontPadding = true; setLineSpacing(dp(2).toFloat(), 1f)
+    }
+
+    // --- Mi nube ---
+    // La nube es opcional y apagada por defecto. Sin activarla y sin clave,
+    // la app nunca contacta ningún servidor (ver CloudSettings).
+
+    private fun parentPath(path: String): String {
+        val idx = path.lastIndexOf('/')
+        return if (idx <= 0) "" else path.substring(0, idx)
+    }
+
+    private fun showNube() {
+        sectionHeading("Mi nube", "Tus fotos y videos en tu nube privada.")
+        if (!CloudSettings.isConfigured(this)) {
+            infoCard("La nube no está conectada. Actívala en Ajustes: elige tu servidor y tu clave. Sin eso, la app no contacta ningún servidor y sigue siendo solo galería local.")
+            action("⚙", "Ir a Ajustes", "Conectar a mi nube") { section = "Ajustes"; render() }
+            return
+        }
+        note("Conectado a " + CloudSettings.serverUrl(this))
+        action("↻", "Actualizar", "Volver a cargar la lista de archivos") { loadNube(nubePath) }
+        action("⇪", "Sincronizar ahora", "Subir las fotos y videos nuevos del teléfono") { syncNowFromUi() }
+        if (nubePath.isNotEmpty()) {
+            action("⬆", "Carpeta superior", "Volver a " + parentPath(nubePath)) {
+                nubePath = parentPath(nubePath)
+                loadNube(nubePath)
+            }
+        }
+        if (!nubeLoading && nubeLoadedPath != nubePath) {
+            loadNube(nubePath)
+            return
+        }
+        if (nubeLoading) {
+            infoCard("Cargando…")
+            return
+        }
+        if (nubeEntries.isEmpty()) {
+            infoCard(nubeError ?: "No hay archivos en esta carpeta.")
+            return
+        }
+        for (entry in nubeEntries) {
+            if (entry.isDir) {
+                action("📁", entry.name, "Carpeta") {
+                    nubePath = entry.path
+                    loadNube(nubePath)
+                }
+            } else {
+                val icon = if (entry.isImage) "🖼" else if (entry.isVideo) "▶" else "📄"
+                val sub = formatSize(entry.size) + if (entry.modified > 0) " - " + formatDate(entry.modified) else ""
+                action(icon, entry.name, sub) { openNubeFile(entry) }
+            }
+        }
+    }
+
+    private fun loadNube(path: String) {
+        nubePath = path
+        nubeLoadedPath = path
+        nubeLoading = true
+        render()
+        Thread {
+            val res = NubeApi.list(this, path)
+            mainHandler.post {
+                nubeLoading = false
+                if (section != "Nube") return@post
+                if (res.ok) {
+                    nubeEntries = res.value ?: emptyList()
+                    nubeError = null
+                } else {
+                    nubeEntries = emptyList()
+                    nubeError = res.error ?: "No se pudo cargar la nube"
+                    Toast.makeText(this, nubeError, Toast.LENGTH_LONG).show()
+                }
+                render()
+            }
+        }.start()
+    }
+
+    private fun openNubeFile(entry: NubeApi.RemoteEntry) {
+        val safeName = entry.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val dest = File(File(cacheDir, "nube"), safeName)
+        Toast.makeText(this, "Descargando " + entry.name + "…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val res = NubeApi.download(this, entry.path, dest)
+            mainHandler.post {
+                if (!res.ok || res.value == null) {
+                    Toast.makeText(this, res.error ?: "No se pudo descargar", Toast.LENGTH_LONG).show()
+                    return@post
+                }
+                val file = res.value
+                if (entry.isImage) {
+                    showNubeImage(file)
+                } else if (entry.isVideo) {
+                    showNubeVideo(file)
+                } else {
+                    Toast.makeText(this, "Descargado: " + file.name, Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun showNubeImage(file: File) {
+        try {
+            val bitmap = BitmapFactory.decodeFile(file.absolutePath)
+            if (bitmap == null) {
+                Toast.makeText(this, "No se pudo abrir esta imagen.", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val viewer = Dialog(this)
+            val image = ImageView(this).apply {
+                setImageBitmap(bitmap)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setBackgroundColor(Color.BLACK)
+            }
+            viewer.setContentView(image)
+            viewer.window?.setBackgroundDrawableResource(android.R.color.black)
+            viewer.show()
+            viewer.window?.setLayout(-1, -1)
+        } catch (_: Exception) {
+            Toast.makeText(this, "No se pudo abrir esta imagen.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showNubeVideo(file: File) {
+        try {
+            val viewer = Dialog(this)
+            val player = VideoView(this).apply {
+                setVideoPath(file.absolutePath)
+                val controller = MediaController(this@MainActivity)
+                controller.setAnchorView(this)
+                setMediaController(controller)
+                setOnPreparedListener { mediaPlayer ->
+                    mediaPlayer.isLooping = false
+                    start()
+                }
+                setOnErrorListener { _, _, _ ->
+                    Toast.makeText(this@MainActivity, "No se pudo reproducir este video.", Toast.LENGTH_SHORT).show()
+                    viewer.dismiss()
+                    true
+                }
+            }
+            viewer.setContentView(player)
+            viewer.window?.setBackgroundDrawableResource(android.R.color.black)
+            viewer.show()
+            viewer.window?.setLayout(-1, -1)
+        } catch (_: Exception) {
+            Toast.makeText(this, "No se pudo abrir este video.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun syncNowFromUi() {
+        if (!CloudSettings.isConfigured(this)) {
+            Toast.makeText(this, "La nube no está conectada", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "Sincronizando…", Toast.LENGTH_SHORT).show()
+        CloudSync.syncNow(this) { stats, _ ->
+            mainHandler.post {
+                val msg = if (stats.uploaded > 0 && stats.failed == 0) {
+                    "Sincronizados " + stats.uploaded + " archivos nuevos"
+                } else if (stats.uploaded > 0) {
+                    "Sincronizados " + stats.uploaded + ", " + stats.failed + " con error"
+                } else if (stats.failed > 0) {
+                    "No se pudo sincronizar. Revisa la conexión."
+                } else {
+                    "No hay archivos nuevos para subir"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                if (section == "Nube") render()
+            }
+        }
+    }
+
+    /** Sincronización automática al abrir la app (una vez por proceso, en silencio). */
+    private fun maybeAutoSync() {
+        if (CloudSync.autoSyncDone) return
+        if (!CloudSettings.isConfigured(this)) return
+        if (appLockEnabled() && !AppLockSession.isValid()) return
+        CloudSync.autoSyncDone = true
+        CloudSync.syncNow(this) { _, _ -> }
+    }
+
+    private fun askCloudServer(onDone: () -> Unit) {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            hint = "https://nube.degdl.com"
+            setText(CloudSettings.serverUrl(this@MainActivity))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Servidor de mi nube")
+            .setMessage("La dirección de tu nube privada. Solo se guarda en este teléfono.")
+            .setView(input)
+            .setPositiveButton("Guardar") { _, _ ->
+                val url = input.text.toString().trim().trimEnd('/')
+                if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                    Toast.makeText(this, "La dirección debe empezar por https://", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                if (CloudSettings.securePrefs(this) == null) {
+                    Toast.makeText(this, "No se pudo guardar de forma segura en este teléfono", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                CloudSettings.setServerUrl(this, url)
+                onDone()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun askCloudKey(onDone: () -> Unit) {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            hint = "Clave secreta"
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Clave de mi nube")
+            .setMessage("La clave que pusiste en el servidor. Solo se guarda en este teléfono, cifrada.")
+            .setView(input)
+            .setPositiveButton("Guardar") { _, _ ->
+                val key = input.text.toString()
+                if (key.isBlank()) {
+                    Toast.makeText(this, "La clave no puede estar vacía", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                if (CloudSettings.securePrefs(this) == null) {
+                    Toast.makeText(this, "No se pudo guardar de forma segura en este teléfono", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                CloudSettings.setSecretKey(this, key)
+                onDone()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun enableCloudAfterConfig() {
+        if (CloudSettings.serverUrl(this).isBlank() || CloudSettings.secretKey(this).isBlank()) {
+            Toast.makeText(this, "Falta el servidor o la clave", Toast.LENGTH_SHORT).show()
+            return
+        }
+        CloudSettings.setEnabled(this, true)
+        Toast.makeText(this, "Nube activada", Toast.LENGTH_SHORT).show()
+        render()
+    }
+
+    private fun testCloudConnection() {
+        if (!CloudSettings.isConfigured(this)) {
+            Toast.makeText(this, "Primero configura el servidor y la clave", Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this, "Probando conexión…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val res = NubeApi.list(this, "")
+            mainHandler.post {
+                if (res.ok) {
+                    Toast.makeText(this, "Conexión correcta: " + (res.value?.size ?: 0).toString() + " elementos en tu nube", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this, res.error ?: "No se pudo conectar", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
     }
 
     private fun rounded(color: Int, radius: Int) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
